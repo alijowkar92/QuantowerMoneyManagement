@@ -1,5 +1,8 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.15).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.16).
 // Three TEST-only click plans: Execute, BE, Close 50%.
+// TEST left-click ownership is separate from eligibility. Even a rejected or
+// cancelled gesture consumes its observed release; native capture/dispatch
+// behavior still requires validation in Quantower. No order APIs are called.
 // BE/Close 50% TEST management may resolve a missing direct SL through one
 // explicitly matching Order.PositionId in the same account/connection/contract.
 // Missing/conflicting identifiers or ambiguous orders never establish coverage.
@@ -1587,6 +1590,9 @@ namespace QuantowerMoneyManagement
         private TestSetup testDrawSetup, testPressSetup;
         private bool testDrawn, testHasAccepted;
         private long testAcceptedAt;
+        // An owned TEST left-click may have no eligible action (blocked or
+        // cancelled). Keep consuming that gesture until the left release.
+        private bool testClickOwned;
         private TestAction testPressed;
         private Rectangle testPressBounds;
         private StopCoverageProbe.Result testDrawScope, testPressScope;
@@ -1605,6 +1611,7 @@ namespace QuantowerMoneyManagement
         {
             testDrawn = testHasAccepted = false;
             testAcceptedAt = 0;
+            testClickOwned = false;
             testPressed = TestAction.None;
             testPressBounds = Rectangle.Empty;
             testDrawSetup = testPressSetup = default;
@@ -1774,11 +1781,38 @@ namespace QuantowerMoneyManagement
                 (testClockTolerance ? " | Clock skew" : "");
         }
 
-        private void BeginTestClick(TestAction action, ChartMouseNativeEventArgs e)
+        private void OwnTestClick(ChartMouseNativeEventArgs e)
+        {
+            testClickOwned = true;
+            testPressed = TestAction.None;
+            e.Handled = true;
+            e.NeedMouseCapture = true;
+        }
+
+        private void HoldTestClick(ChartMouseNativeEventArgs e, bool cancel)
         {
             e.Handled = true;
+            e.NeedMouseCapture = true;
+            // Cancel eligibility, not ownership. Moving back onto the button
+            // cannot re-arm a cancelled plan. No redraw for an unchanged hold.
+            if (cancel && testPressed != TestAction.None)
+            {
+                testPressed = TestAction.None;
+                testFeedback = "Test cancelled";
+                e.NeedRedraw = true;
+            }
+        }
+
+        private void BeginTestClick(TestAction action, ChartMouseNativeEventArgs e)
+        {
+            // Capture before ANY eligibility check, including disabled buttons.
+            if (testClickOwned)
+            {
+                HoldTestClick(e, true);
+                return;
+            }
+            OwnTestClick(e);
             e.NeedRedraw = true;
-            if (testPressed != TestAction.None) return;
             string issue = TestIssue(action);
             if (issue.Length != 0 || !testDrawn)
             {
@@ -1812,15 +1846,18 @@ namespace QuantowerMoneyManagement
             testPressSetup = testDrawSetup;
             testPressScope = testDrawScope;
             testPressLong = testDrawLong;
-            e.NeedMouseCapture = true;
         }
 
         private void FinishTestClick(ChartMouseNativeEventArgs e, bool release)
         {
             TestAction action = testPressed;
             testPressed = TestAction.None; // consume before any validation
+            testClickOwned = false;
             e.Handled = true;
             e.NeedMouseCapture = false;
+            // Releasing a blocked/cancelled press must never revalidate it,
+            // overwrite its diagnostic or trigger an action.
+            if (action == TestAction.None) return;
             e.NeedRedraw = true;
             if (!release || e.Window == null || !e.Window.IsMainWindow || panelCollapsed ||
                 e.Button != NativeMouseButtons.Left ||
@@ -2103,13 +2140,20 @@ namespace QuantowerMoneyManagement
 
         private void MouseDown(object sender, ChartMouseNativeEventArgs e)
         {
-            if (e.Button != NativeMouseButtons.Left ||
-                e.Window == null || !e.Window.IsMainWindow || e.Handled) return;
-
             string accountReport = null;
             lock (ui)
             {
                 if (!active || !ReferenceEquals(e.Chart, chart)) return;
+                // A second down while still owning a gesture (including a
+                // missed release) is consumed and cancels any armed plan.
+                // The next observed left up clears the ownership safely.
+                if (testClickOwned)
+                {
+                    HoldTestClick(e, true);
+                    return;
+                }
+                if (e.Button != NativeMouseButtons.Left ||
+                    e.Window == null || !e.Window.IsMainWindow || e.Handled) return;
                 if (refreshRequested)
                 {
                     refreshRequested = false;
@@ -2117,10 +2161,14 @@ namespace QuantowerMoneyManagement
                 }
 
                 Point point = e.Location;
+                bool testHit = executeButton.Contains(point) || breakEvenButton.Contains(point) || closeHalfButton.Contains(point);
                 // A chart click outside the active field cancels the draft.
                 // Consume that chart event; never use it to initiate another MM action.
                 if (riskDialog != null)
                 {
+                    // A TEST-button press that only closes the editor still
+                    // owns its release, but does not arm a TEST plan.
+                    if (testHit) OwnTestClick(e);
                     CancelRiskDialog();
                     inputStatus = "";
                     e.Handled = true;
@@ -2128,12 +2176,7 @@ namespace QuantowerMoneyManagement
                     return;
                 }
 
-                if (testPressed != TestAction.None)
-                {
-                    e.Handled = true;
-                    return;
-                }
-                if (executeButton.Contains(point) || breakEvenButton.Contains(point) || closeHalfButton.Contains(point))
+                if (testHit)
                 {
                     TestAction action = executeButton.Contains(point) ? TestAction.Execute :
                         breakEvenButton.Contains(point) ? TestAction.BreakEven : TestAction.CloseHalf;
@@ -2290,15 +2333,10 @@ namespace QuantowerMoneyManagement
                     refreshRequested = false;
                     e.NeedRedraw = true;
                 }
-                if (testPressed != TestAction.None)
+                if (testClickOwned)
                 {
-                    if (e.Window == null || !e.Window.IsMainWindow || !testPressBounds.Contains(e.Location))
-                        FinishTestClick(e, false);
-                    else
-                    {
-                        e.Handled = true;
-                        e.NeedMouseCapture = true;
-                    }
+                    HoldTestClick(e, e.Handled || e.Window == null || !e.Window.IsMainWindow ||
+                        !testPressBounds.Contains(e.Location));
                     return;
                 }
                 if (drag == DragTarget.None || e.Window == null || !e.Window.IsMainWindow) return;
@@ -2358,9 +2396,11 @@ namespace QuantowerMoneyManagement
         {
             lock (ui)
             {
-                if (testPressed != TestAction.None && ReferenceEquals(e.Chart, chart))
+                if (testClickOwned && ReferenceEquals(e.Chart, chart))
                 {
-                    FinishTestClick(e, active);
+                    // Other button releases cannot finish a left-click plan.
+                    if (e.Button != NativeMouseButtons.Left) HoldTestClick(e, true);
+                    else FinishTestClick(e, active && !e.Handled);
                     return;
                 }
             }
@@ -2371,9 +2411,9 @@ namespace QuantowerMoneyManagement
         {
             lock (ui)
             {
-                if (testPressed != TestAction.None && ReferenceEquals(e.Chart, chart))
+                if (testClickOwned && ReferenceEquals(e.Chart, chart))
                 {
-                    FinishTestClick(e, false);
+                    HoldTestClick(e, true);
                     return;
                 }
             }
@@ -2956,7 +2996,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.15", font, text,
+                DrawCell(g, "MM v0.4.16", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
