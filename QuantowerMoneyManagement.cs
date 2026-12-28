@@ -1,9 +1,12 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.8).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.9).
 // No order submission, modification or cancellation.
 // Estimates for ONE new Market or Pending (Limit or Stop) entry only. No account/day authorization.
 // Account diagnostics are read-only and user-triggered. No Balance-to-Equity
 // conversion; percent sizing remains disabled. Daily risk, existing positions/
 // orders, and P95 execution sampling are not yet integrated or validated.
+// Commission defaults: Tradeify published round-trip fees, 2026-10-17.
+// https://help.tradeify.co/en/articles/10468315-trading-commission-fees
+// These are editable estimates, not live account-specific fees. Slippage remains a separate input.
 
 using System;
 using System.Drawing;
@@ -968,8 +971,13 @@ namespace QuantowerMoneyManagement
 
     public sealed class QuantowerMoneyManagement : Indicator
     {
-        [InputParameter("Round-trip commission per contract (USD)", 1)]
-        public string Commission = "";
+        // New field names and sort indexes deliberately avoid inheriting the
+        // old single commission input (which may contain a test-only zero).
+        [InputParameter("Tradeify MYM / MNQ round-trip commission (USD)", 10)]
+        public string TradeifyMicroCommission = "1.82";
+
+        [InputParameter("Tradeify YM / NQ round-trip commission (USD)", 11)]
+        public string TradeifyMiniCommission = "5.76";
 
         [InputParameter("Initial slippage per execution (ticks)", 2)]
         public string SlippageTicks = "";
@@ -1012,7 +1020,7 @@ namespace QuantowerMoneyManagement
         private readonly MarketEstimateDisplay marketDisplay = new MarketEstimateDisplay();
         // Equality uses Double.Equals for the absent-line NaN sentinels.
         private (Symbol symbol, bool pending, bool percent, decimal? budget, double stop,
-            double entry, bool reward, double target, string fee, string slip) displayKey;
+            double entry, bool reward, double target, string microFee, string miniFee, string slip) displayKey;
         private bool displayKeySet;
         private readonly object ui = new object();
         private IChart chart;
@@ -1537,10 +1545,11 @@ namespace QuantowerMoneyManagement
                 || decimal.TryParse(text, style, CultureInfo.CurrentCulture, out number);
         }
 
-        private static bool TryContract(Symbol symbol, out decimal tick, out decimal tickValue)
+        private static bool TryContract(Symbol symbol, out decimal tick, out decimal tickValue, out bool micro)
         {
             tick = 0;
             tickValue = 0;
+            micro = false;
             if (symbol == null || symbol.SymbolType != SymbolType.Futures ||
                 symbol.FutureContractType == FutureContractType.Spread) return false;
 
@@ -1551,9 +1560,9 @@ namespace QuantowerMoneyManagement
             switch (root)
             {
                 case "YM":  tick = 1m;    tickValue = 5m;   break;
-                case "MYM": tick = 1m;    tickValue = 0.5m; break;
+                case "MYM": tick = 1m;    tickValue = 0.5m; micro = true; break;
                 case "NQ":  tick = 0.25m; tickValue = 5m;   break;
-                case "MNQ": tick = 0.25m; tickValue = 0.5m; break;
+                case "MNQ": tick = 0.25m; tickValue = 0.5m; micro = true; break;
                 default: return false;
             }
             return true;
@@ -1621,7 +1630,7 @@ namespace QuantowerMoneyManagement
             try
             {
                 Symbol s = Symbol;
-                if (!TryContract(s, out decimal tick, out decimal tickValue))
+                if (!TryContract(s, out decimal tick, out decimal tickValue, out bool micro))
                     return "Unsupported or unverified symbol";
 
                 decimal entry;
@@ -1683,7 +1692,7 @@ namespace QuantowerMoneyManagement
                     Math.Abs(actualCost - (double)tickValue) > 0.0000001)
                     return "Tick size / value not verified";
 
-                if (!ReadNumber(Commission, out decimal commission) || commission < 0)
+                if (!ReadNumber(micro ? TradeifyMicroCommission : TradeifyMiniCommission, out decimal commission) || commission < 0)
                     return "Set round-trip commission";
                 if (!ReadNumber(SlippageTicks, out decimal slippage) || slippage < 0)
                     return "Set initial slippage in ticks";
@@ -2009,7 +2018,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.8", font, text,
+                DrawCell(g, "MM v0.4.9", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -2027,7 +2036,7 @@ namespace QuantowerMoneyManagement
 
                 // Display-only calculations are unnecessary when the body is hidden.
                 var key = (symbol: Symbol, pendingMode, percentMode, riskBudget, stopPrice,
-                    entryPrice, rewardEnabled, rewardPrice, Commission, SlippageTicks);
+                    entryPrice, rewardEnabled, rewardPrice, TradeifyMicroCommission, TradeifyMiniCommission, SlippageTicks);
                 if (!displayKeySet || !displayKey.Equals(key) ||
                     !ReferenceEquals(displayKey.symbol, key.symbol))
                 {
