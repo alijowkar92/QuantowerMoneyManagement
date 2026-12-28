@@ -1,4 +1,4 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.5).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.6).
 // No order submission, modification or cancellation.
 // Estimates for ONE new Market or Pending (Limit or Stop) entry only. No account/day authorization.
 // Account equity, daily risk, existing positions/orders, and P95 execution
@@ -109,6 +109,9 @@ namespace QuantowerMoneyManagement
             _ => "Entry"
         };
 
+        internal static bool ValidLines(double entry, double stop) =>
+            double.IsFinite(entry) && entry > 0 && double.IsFinite(stop) && stop > 0 && entry != stop;
+
         private static bool ValidInputs(double entry, double stop, double bid, double ask) =>
             double.IsFinite(entry) && entry > 0 && double.IsFinite(stop) && stop > 0 &&
             double.IsFinite(bid) && bid > 0 && double.IsFinite(ask) && ask >= bid;
@@ -119,8 +122,8 @@ namespace QuantowerMoneyManagement
         {
             if (!ValidInputs(entry, stop, bid, ask)) return "Invalid Pending prices";
             if (stop == entry) return "Entry and SL must differ";
-            if (kind == PendingEntryKind.None) return "Move Entry to classify";
-            if (IsLong(kind) != (stop < entry)) return "SL crossed Entry | Move Entry";
+            if (kind == PendingEntryKind.None) return "Move Entry or SL";
+            if (IsLong(kind) != (stop < entry)) return "SL crossed Entry | Move either line";
             switch (kind)
             {
                 case PendingEntryKind.BuyLimit:
@@ -138,8 +141,53 @@ namespace QuantowerMoneyManagement
                 case PendingEntryKind.SellStop:
                     return entry >= bid ? "Sell Stop: Entry crossed" : "";
                 default:
-                    return "Move Entry to classify";
+                    return "Move Entry or SL";
             }
+        }
+    }
+
+    // Display-only stability. Invalidity is signaled immediately, even when
+    // short-lived detailed reasons alternate. Reveal a specific reason (or
+    // recovery) only after it stays unchanged for the hold interval.
+    // No timer, polling, delayed risk validation or cached ready state.
+    internal sealed class QuoteStatusDisplay
+    {
+        private const long DetailHoldMs = 1500;
+        private string candidate;
+        private long since;
+        private bool unavailable;
+
+        internal void Reset()
+        {
+            candidate = null;
+            since = 0;
+            unavailable = false;
+        }
+
+        // issue == null: another, directly actionable status; "" : valid quote
+        // and order geometry. A non-empty issue means the setup is not ready.
+        internal string Update(string normalStatus, string issue, bool pending, long now)
+        {
+            if (issue == null)
+            {
+                Reset();
+                return normalStatus;
+            }
+
+            string notReady = pending ? "Pending not ready" : "Market not ready";
+            if (issue.Length != 0) unavailable = true;
+            if (!unavailable) return normalStatus;
+
+            if (!string.Equals(candidate, issue, StringComparison.Ordinal))
+            {
+                candidate = issue;
+                since = now;
+            }
+            if (now - since < DetailHoldMs) return notReady;
+            if (issue.Length != 0) return issue;
+
+            Reset();
+            return normalStatus;
         }
     }
 
@@ -614,8 +662,9 @@ namespace QuantowerMoneyManagement
         private double rewardPrice = double.NaN;
         private bool pendingMode;
         private PendingEntryKind pendingKind;
-        private bool pendingAwaitingStop;
+        private bool pendingAwaitingQuote;
         private Symbol pendingSymbol;
+        private readonly QuoteStatusDisplay quoteDisplay = new QuoteStatusDisplay();
         private bool rewardEnabled;
         private Rectangle button, rewardButton, handle, entryHandle, rewardHandle;
         private Rectangle panel, usdButton, percentButton, riskButton, marketButton, pendingButton;
@@ -629,8 +678,9 @@ namespace QuantowerMoneyManagement
         private string inputStatus = "";
 
         // The size/ratio cache is keyed by every numeric input to those pure
-        // calculations. Quotes, timestamp, tick metadata and validity are still
-        // checked on each paint before a cached calculation can be displayed.
+        // calculations. Tick metadata and risk inputs must remain valid.
+        // Market estimates require a fresh quote; Pending estimates use the
+        // fixed lines independently of market readiness.
         private bool calcReady;
         private (decimal? budget, decimal entry, decimal stop, decimal? target,
             decimal tick, decimal value, decimal fee, decimal slip) calcKey;
@@ -682,8 +732,9 @@ namespace QuantowerMoneyManagement
             stopPrice = entryPrice = rewardPrice = double.NaN;
             pendingMode = rewardEnabled = percentMode = false;
             pendingKind = PendingEntryKind.None;
-            pendingAwaitingStop = false;
+            pendingAwaitingQuote = false;
             pendingSymbol = null;
+            quoteDisplay.Reset();
             riskBudget = null;
             panelPositionSet = false;
             panelCollapsed = false;
@@ -853,7 +904,15 @@ namespace QuantowerMoneyManagement
                     if (nextMode != pendingMode)
                     {
                         pendingMode = nextMode;
-                        entryPrice = pendingMode ? CenterPrice(e.Window) : double.NaN;
+                        if (pendingMode)
+                        {
+                            // One click creates both lines. Preserve an existing
+                            // SL, and place a new Entry apart from it.
+                            entryPrice = InitialPriceApartFrom(e.Window, stopPrice, false);
+                            if (!double.IsFinite(stopPrice))
+                                stopPrice = InitialPriceApartFrom(e.Window, entryPrice, true);
+                        }
+                        else entryPrice = double.NaN;
                         CapturePendingKind();
                         calcReady = false;
                         e.NeedRedraw = true;
@@ -883,9 +942,13 @@ namespace QuantowerMoneyManagement
                     }
                     else
                     {
-                        stopPrice = CenterPrice(e.Window);
-                        CompleteInitialPendingStop();
+                        stopPrice = pendingMode
+                            ? InitialPriceApartFrom(e.Window, entryPrice, true)
+                            : CenterPrice(e.Window);
                     }
+                    // SL can still be turned off manually. Re-enabling it or
+                    // moving either line is a new explicit Pending setup.
+                    if (pendingMode) CapturePendingKind();
                     calcReady = false;
                     e.Handled = true;
                     e.NeedRedraw = true;
@@ -957,7 +1020,7 @@ namespace QuantowerMoneyManagement
                         if (drag == DragTarget.Stop)
                         {
                             stopPrice = nextPrice;
-                            CompleteInitialPendingStop();
+                            if (pendingMode) CapturePendingKind();
                         }
                         else if (drag == DragTarget.Entry)
                         {
@@ -992,6 +1055,29 @@ namespace QuantowerMoneyManagement
         {
             Rectangle r = window.ClientRectangle;
             return PriceAt(window, r.Top + r.Height / 2.0);
+        }
+
+        // Initial placement only. Prefer visibly separated lines; if the
+        // chart rounds both to one price, use one valid adjacent tick instead.
+        // Never move an SL that the user has already positioned.
+        private double InitialPriceApartFrom(IChartWindow window, double other, bool preferLower)
+        {
+            double center = CenterPrice(window);
+            if (!double.IsFinite(other)) return center;
+            if (double.IsFinite(center) && center != other) return center;
+
+            Rectangle r = window.ClientRectangle;
+            double offsetPrice = PriceAt(window, r.Top + r.Height * (preferLower ? 0.60 : 0.40));
+            if (double.IsFinite(offsetPrice) && offsetPrice != other) return offsetPrice;
+
+            try
+            {
+                double tick = Symbol?.GetTickSize(other) ?? double.NaN;
+                if (!double.IsFinite(tick) || tick <= 0) return double.NaN;
+                double next = other + (preferLower ? -tick : tick);
+                return double.IsFinite(next) && next > 0 && next != other ? next : double.NaN;
+            }
+            catch (Exception) { return double.NaN; }
         }
 
         private double PriceAt(IChartWindow window, double y)
@@ -1041,34 +1127,39 @@ namespace QuantowerMoneyManagement
             return true;
         }
 
-        // Called only for explicit Pending selection or a tick-rounded Entry edit.
-        // If SL is not yet positioned, defer the first classification until that
-        // manual setup is completed. No quote event or paint can change the type.
+        // A manual Pending/Entry/SL change starts a new classification.
+        // If a fresh quote is temporarily unavailable, finish that same edit
+        // once on the next verified quote, without ever flipping a captured
+        // type in response to passive market movements.
         private void CapturePendingKind()
         {
             pendingKind = PendingEntryKind.None;
             pendingSymbol = null;
-            pendingAwaitingStop = pendingMode && double.IsFinite(entryPrice) &&
-                (!double.IsFinite(stopPrice) || stopPrice == entryPrice);
-            if (!pendingMode || pendingAwaitingStop || !double.IsFinite(entryPrice)) return;
+            pendingAwaitingQuote = false;
+            quoteDisplay.Reset();
+            if (!pendingMode || !PendingEntryRules.ValidLines(entryPrice, stopPrice)) return;
             try
             {
                 Symbol s = Symbol;
-                if (!TryReadFreshQuote(s, out double bid, out double ask, out _)) return;
-                pendingKind = PendingEntryRules.Classify(entryPrice, stopPrice, bid, ask);
-                if (pendingKind != PendingEntryKind.None) pendingSymbol = s;
+                if (s == null) return;
+                pendingSymbol = s;
+                if (TryReadFreshQuote(s, out double bid, out double ask, out _))
+                    pendingKind = PendingEntryRules.Classify(entryPrice, stopPrice, bid, ask);
+                else
+                    pendingAwaitingQuote = true;
             }
             catch (Exception)
             {
-                pendingKind = PendingEntryKind.None;
-                pendingSymbol = null;
+                // Retry a not-yet-classified edit only if its symbol is known.
+                pendingAwaitingQuote = pendingSymbol != null;
             }
         }
 
-        private void CompleteInitialPendingStop()
+        private void CompletePendingQuote(Symbol s, double bid, double ask)
         {
-            if (pendingAwaitingStop && double.IsFinite(stopPrice) && stopPrice != entryPrice)
-                CapturePendingKind();
+            if (!pendingAwaitingQuote || !ReferenceEquals(pendingSymbol, s)) return;
+            pendingAwaitingQuote = false;
+            pendingKind = PendingEntryRules.Classify(entryPrice, stopPrice, bid, ask);
         }
 
         private static bool TryReadFreshQuote(Symbol s, out double bid, out double ask, out string status)
@@ -1107,11 +1198,13 @@ namespace QuantowerMoneyManagement
             return true;
         }
 
-        private string Preview(out int? quantity, out string ratioText, out string rewardStatus)
+        private string Preview(out int? quantity, out string ratioText, out string rewardStatus,
+            out string marketIssue)
         {
             quantity = null;
             ratioText = rewardEnabled ? "—" : "Off";
             rewardStatus = "";
+            marketIssue = null;
             if (!string.IsNullOrEmpty(inputStatus)) return inputStatus;
             if (riskDialog != null) return "Editing risk";
             if (!double.IsFinite(stopPrice)) return "Click SL to create a line";
@@ -1121,32 +1214,53 @@ namespace QuantowerMoneyManagement
                 if (!TryContract(s, out decimal tick, out decimal tickValue))
                     return "Unsupported or unverified symbol";
 
-                if (!TryReadFreshQuote(s, out double bid, out double ask, out string quoteStatus))
-                    return quoteStatus;
-
                 decimal entry;
                 string direction;
+                string quoteIssue = "";
                 if (pendingMode)
                 {
                     if (!double.IsFinite(entryPrice)) return "Set Pending entry";
-                    if (pendingKind != PendingEntryKind.None && !ReferenceEquals(pendingSymbol, s))
-                        return "Symbol changed | Move Entry";
-                    string pendingStatus = PendingEntryRules.Validate(pendingKind, entryPrice, stopPrice, bid, ask);
-                    if (pendingStatus.Length != 0) return pendingStatus;
-                    direction = PendingEntryRules.IsLong(pendingKind) ? "LONG" : "SHORT";
+                    if (!PendingEntryRules.ValidLines(entryPrice, stopPrice))
+                        return "Entry and SL must differ";
+                    if (!ReferenceEquals(pendingSymbol, s))
+                        return "Symbol changed | Move either line";
+
+                    // Pending uses fixed Entry and SL, not today's Bid or Ask.
+                    // Even when the quote is stale or the order was crossed,
+                    // a verified numeric estimate remains useful for planning.
+                    direction = stopPrice < entryPrice ? "LONG" : "SHORT";
                     entry = (decimal)entryPrice;
+                    if (TryReadFreshQuote(s, out double bid, out double ask, out string quoteStatus))
+                    {
+                        CompletePendingQuote(s, bid, ask);
+                        quoteIssue = PendingEntryRules.Validate(pendingKind, entryPrice, stopPrice, bid, ask);
+                    }
+                    else quoteIssue = quoteStatus;
                 }
-                else if (stopPrice < bid)
+                else
                 {
-                    direction = "LONG";
-                    entry = (decimal)ask;
+                    // Keeping Market's original strict quote requirement.
+                    if (!TryReadFreshQuote(s, out double bid, out double ask, out string quoteStatus))
+                    {
+                        marketIssue = quoteStatus;
+                        return quoteStatus;
+                    }
+                    if (stopPrice < bid)
+                    {
+                        direction = "LONG";
+                        entry = (decimal)ask;
+                    }
+                    else if (stopPrice > ask)
+                    {
+                        direction = "SHORT";
+                        entry = (decimal)bid;
+                    }
+                    else
+                    {
+                        marketIssue = "SL is inside or at the spread";
+                        return marketIssue;
+                    }
                 }
-                else if (stopPrice > ask)
-                {
-                    direction = "SHORT";
-                    entry = (decimal)bid;
-                }
-                else return "SL is inside or at the spread";
 
                 double actualTick = s.GetTickSize((double)entry);
                 double actualCost = s.GetTickCost((double)entry);
@@ -1192,6 +1306,9 @@ namespace QuantowerMoneyManagement
                 if (percentMode) return "Account equity not verified";
                 if (!cachedSizeValid) return "Risk inputs invalid";
                 quantity = cachedQty;
+                // Always distinguish estimate from order readiness. A quote
+                // failure must not look ready just because a size is visible.
+                marketIssue = quoteIssue;
                 return cachedQty == 0 ? "Below minimum contract risk" : direction + " | Entry estimate";
             }
             catch (Exception)
@@ -1199,6 +1316,7 @@ namespace QuantowerMoneyManagement
                 quantity = null;
                 ratioText = rewardEnabled ? "—" : "Off";
                 rewardStatus = "";
+                marketIssue = null;
                 return "Data unavailable";
             }
         }
@@ -1464,7 +1582,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.5", font, text,
+                DrawCell(g, "MM v0.4.6", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -1481,7 +1599,9 @@ namespace QuantowerMoneyManagement
                     rewardEnabled ? selected : background, border, layout);
 
                 // Display-only calculations are unnecessary when the body is hidden.
-                string status = Preview(out int? quantity, out string rr, out string rewardStatus);
+                string status = Preview(out int? quantity, out string rr, out string rewardStatus,
+                    out string marketIssue);
+                status = quoteDisplay.Update(status, marketIssue, pendingMode, Environment.TickCount64);
                 string risk = riskBudget.HasValue
                     ? riskBudget.Value.ToString("0.##", CultureInfo.InvariantCulture) + (percentMode ? " %" : " $")
                     : (percentMode ? "Set %" : "Set USD");
