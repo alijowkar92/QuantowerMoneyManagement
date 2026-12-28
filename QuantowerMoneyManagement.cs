@@ -1,4 +1,4 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.1).
 // No order submission, modification or cancellation.
 // Estimates for ONE new Market or Limit entry only. No account/day authorization.
 // Account equity, daily risk, existing positions/orders, and P95 execution
@@ -74,34 +74,89 @@ namespace QuantowerMoneyManagement
         }
     }
 
-    // Standard Windows dialog, created only when the user clicks Risk.
-    // No global keyboard hooks, additional application processes, or UI packages.
-    // The modal message loop is on a dedicated background thread, not the chart thread.
+    // Native, borderless edit control visually aligned with the Risk cell.
+    // The small modeless window has the chart's verified native owner; it
+    // cannot sit behind that owner. No global keyboard hooks or host subclassing.
+    // Its message pump is isolated from chart rendering.
     internal sealed class RiskInputDialog
     {
-        private const int IDOK = 1, IDCANCEL = 2, EditId = 101, ErrorId = 102;
-        private const uint WM_INITDIALOG = 0x0110, WM_COMMAND = 0x0111, WM_CLOSE = 0x0010,
-            WM_NCDESTROY = 0x0082, EM_SETSEL = 0x00B1, EM_LIMITTEXT = 0x00C5,
+        private const int EditId = 101;
+        private const uint WM_INITDIALOG = 0x0110, WM_ACTIVATE = 0x0006,
+            WM_CLOSE = 0x0010, WM_DESTROY = 0x0002, WM_KEYDOWN = 0x0100,
+            WM_CTLCOLOREDIT = 0x0133, WM_CTLCOLORDLG = 0x0136,
+            WM_SETFONT = 0x0030, EM_SETSEL = 0x00B1, EM_LIMITTEXT = 0x00C5,
             CancelMessage = 0x8514;
         private readonly bool percent;
         private readonly decimal? initial;
+        private readonly IntPtr owner;
+        private readonly Rectangle screenBounds;
+        private readonly NativeRect ownerBounds;
+        private readonly IntPtr dpiContext;
+        private readonly uint textColor, backgroundColor;
         private readonly Action<RiskInputDialog, decimal?, bool> completed;
+        private readonly Action<RiskInputDialog> invalid;
         private int cancelled;
-        private IntPtr dialogWindow;
+        private IntPtr dialogWindow, editWindow, brush, editFont;
         private decimal? result;
-        private bool failed;
+        private bool failed, ready;
 
-        internal RiskInputDialog(bool percent, decimal? initial,
-            Action<RiskInputDialog, decimal?, bool> completed)
+        private RiskInputDialog(bool percent, decimal? initial, IntPtr owner, Rectangle screenBounds,
+            NativeRect ownerBounds, IntPtr dpiContext, Color text, Color background,
+            Action<RiskInputDialog, decimal?, bool> completed, Action<RiskInputDialog> invalid)
         {
             this.percent = percent;
             this.initial = initial;
+            this.owner = owner;
+            this.screenBounds = screenBounds;
+            this.ownerBounds = ownerBounds;
+            this.dpiContext = dpiContext;
+            textColor = ToColorRef(text);
+            backgroundColor = ToColorRef(background);
             this.completed = completed;
+            this.invalid = invalid;
+        }
+
+        // Must be called during the user's chart click, with the same coordinate
+        // origin used for hit testing. Reject any owner outside this process.
+        internal static RiskInputDialog TryCreate(bool percent, decimal? initial, Point chartClick,
+            Rectangle field, Color text, Color background,
+            Action<RiskInputDialog, decimal?, bool> completed, Action<RiskInputDialog> invalid)
+        {
+            try
+            {
+                if (!OperatingSystem.IsWindows() || !field.Contains(chartClick) || !GetCursorPos(out NativePoint cursor))
+                    return null;
+                IntPtr owner = GetAncestor(WindowFromPoint(cursor), 2); // GA_ROOT
+                if (owner == IntPtr.Zero || !IsWindow(owner) ||
+                    GetWindowThreadProcessId(owner, out uint pid) == 0 ||
+                    pid != (uint)Environment.ProcessId ||
+                    !GetWindowRect(owner, out NativeRect ownerBounds)) return null;
+
+                var bounds = new Rectangle(cursor.X - (chartClick.X - field.Left),
+                    cursor.Y - (chartClick.Y - field.Top), field.Width, field.Height);
+                if (bounds.Width < 30 || bounds.Height < 18 || bounds.Left < ownerBounds.Left ||
+                    bounds.Top < ownerBounds.Top || bounds.Right > ownerBounds.Right || bounds.Bottom > ownerBounds.Bottom)
+                    return null;
+
+                var center = new NativePoint { X = bounds.Left + bounds.Width / 2, Y = bounds.Top + bounds.Height / 2 };
+                if (GetAncestor(WindowFromPoint(center), 2) != owner) return null;
+                return new RiskInputDialog(percent, initial, owner, bounds, ownerBounds,
+                    GetThreadDpiAwarenessContext(), text, background, completed, invalid);
+            }
+            catch (Exception) { return null; }
+        }
+
+        internal bool OwnerUnchanged()
+        {
+            // Called only during editor lifetime, on chart UI thread.
+            return IsWindow(owner) && GetWindowRect(owner, out NativeRect now) &&
+                now.Left == ownerBounds.Left && now.Top == ownerBounds.Top &&
+                now.Right == ownerBounds.Right && now.Bottom == ownerBounds.Bottom;
         }
 
         internal void Start()
         {
-            var thread = new Thread(Run) { IsBackground = true, Name = "QMM risk input" };
+            var thread = new Thread(Run) { IsBackground = true, Name = "QMM inline risk" };
             thread.SetApartmentState(ApartmentState.STA);
             thread.Start();
         }
@@ -116,16 +171,120 @@ namespace QuantowerMoneyManagement
         private void Run()
         {
             GCHandle pin = default;
+            IntPtr previousDpi = IntPtr.Zero;
+            DialogProcedure procedure = ProcessMessage;
             try
             {
                 if (Volatile.Read(ref cancelled) != 0) return;
-                byte[] template = BuildTemplate(percent);
+                if (dpiContext != IntPtr.Zero) previousDpi = SetThreadDpiAwarenessContext(dpiContext);
+                if (!OwnerUnchanged() || GetAncestor(GetForegroundWindow(), 2) != owner)
+                {
+                    failed = true;
+                    return;
+                }
+
+                brush = CreateSolidBrush(backgroundColor);
+                editFont = CreateFontW(-Math.Max(12, screenBounds.Height / 2), 0, 0, 0, 400,
+                    0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI");
+                if (brush == IntPtr.Zero || editFont == IntPtr.Zero)
+                {
+                    failed = true;
+                    return;
+                }
+
+                byte[] template = BuildTemplate();
                 pin = GCHandle.Alloc(template, GCHandleType.Pinned);
-                DialogProcedure procedure = ProcessMessage;
-                IntPtr value = DialogBoxIndirectParamW(GetModuleHandleW(null),
-                    pin.AddrOfPinnedObject(), IntPtr.Zero, procedure, IntPtr.Zero);
-                GC.KeepAlive(procedure);
-                if (value == new IntPtr(-1)) failed = true;
+                IntPtr hwnd = CreateDialogIndirectParamW(GetModuleHandleW(null),
+                    pin.AddrOfPinnedObject(), owner, procedure, IntPtr.Zero);
+                if (hwnd == IntPtr.Zero || editWindow == IntPtr.Zero)
+                {
+                    failed = true;
+                    return;
+                }
+                if (Volatile.Read(ref cancelled) != 0) return;
+
+                // Position exactly over the cell; no title bar and no taskbar entry.
+                // The modeless owned window does not disable the chart.
+                if (!SetWindowPos(hwnd, IntPtr.Zero, screenBounds.X, screenBounds.Y,
+                    screenBounds.Width, screenBounds.Height, 0x0014))  // NOZORDER | NOACTIVATE
+                {
+                    failed = true;
+                    return;
+                }
+                if (!GetClientRect(hwnd, out NativeRect client))
+                {
+                    failed = true;
+                    return;
+                }
+
+                int w = client.Right - client.Left, h = client.Bottom - client.Top;
+                int editHeight = Math.Min(h - 2, Math.Max(16, screenBounds.Height / 2 + 5));
+                if (w < 20 || editHeight < 10 ||
+                    !MoveWindow(editWindow, 3, (h - editHeight) / 2, w - 6, editHeight, true))
+                {
+                    failed = true;
+                    return;
+                }
+
+                ShowWindow(hwnd, 5); // SW_SHOW
+                SetForegroundWindow(hwnd);
+                SetFocus(editWindow);
+                SendMessageW(editWindow, EM_SETSEL, IntPtr.Zero, new IntPtr(-1));
+
+                // Fail closed rather than let the user type into the chart.
+                if (GetForegroundWindow() != hwnd || GetFocus() != editWindow)
+                {
+                    failed = true;
+                    return;
+                }
+                ready = true;
+
+                int messageResult;
+                while ((messageResult = GetMessageW(out NativeMessage message, IntPtr.Zero, 0, 0)) > 0)
+                {
+                    if (message.Message == WM_KEYDOWN &&
+                        (message.Window == editWindow || message.Window == hwnd))
+                    {
+                        long key = message.WParam.ToInt64();
+                        if (key == 13) // Enter commits only a validated value.
+                        {
+                            if (Volatile.Read(ref cancelled) == 0 &&
+                                GetForegroundWindow() == hwnd && GetFocus() == editWindow)
+                            {
+                                if (TryReadValue(hwnd, out decimal amount))
+                                {
+                                    // Destruction may deactivate the window; do not
+                                    // interpret that successful commit as an outside click.
+                                    ready = false;
+                                    result = amount;
+                                    DestroyWindow(hwnd);
+                                    break;
+                                }
+                                invalid(this);
+                                SendMessageW(editWindow, EM_SETSEL, IntPtr.Zero, new IntPtr(-1));
+                            }
+                            else
+                            {
+                                result = null;
+                                DestroyWindow(hwnd);
+                                break;
+                            }
+                            continue;
+                        }
+                        if (key == 27 || key == 9) // Escape/Tab cancel the uncommitted draft.
+                        {
+                            ready = false;
+                            DestroyWindow(hwnd);
+                            break;
+                        }
+                    }
+                    if (!IsDialogMessageW(hwnd, ref message))
+                    {
+                        TranslateMessage(ref message);
+                        DispatchMessageW(ref message);
+                    }
+                }
+                if (messageResult < 0) failed = true;
             }
             catch (Exception)
             {
@@ -134,11 +293,32 @@ namespace QuantowerMoneyManagement
             }
             finally
             {
-                if (pin.IsAllocated) pin.Free();
+                // DestroyWindow is called only on the owning editor thread.
+                ready = false;
+                IntPtr hwnd = Interlocked.CompareExchange(ref dialogWindow, IntPtr.Zero, IntPtr.Zero);
+                if (hwnd != IntPtr.Zero && IsWindow(hwnd)) DestroyWindow(hwnd);
                 Interlocked.Exchange(ref dialogWindow, IntPtr.Zero);
-                if (Volatile.Read(ref cancelled) != 0) result = null;
+                if (editFont != IntPtr.Zero) DeleteObject(editFont);
+                if (brush != IntPtr.Zero) DeleteObject(brush);
+                if (pin.IsAllocated) pin.Free();
+                if (previousDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(previousDpi);
+                GC.KeepAlive(procedure);
+                if (Volatile.Read(ref cancelled) != 0 || failed) result = null;
                 completed(this, result, failed);
             }
+        }
+
+        private bool TryReadValue(IntPtr hwnd, out decimal amount)
+        {
+            var buffer = new StringBuilder(64);
+            GetDlgItemTextW(hwnd, EditId, buffer, buffer.Capacity);
+            const NumberStyles style = NumberStyles.AllowDecimalPoint |
+                NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite;
+            string value = buffer.ToString();
+            bool parsed = decimal.TryParse(value, style, CultureInfo.CurrentCulture, out amount) ||
+                decimal.TryParse(value, style, CultureInfo.InvariantCulture, out amount);
+            return parsed && amount > 0 && decimal.Round(amount, 2) == amount &&
+                (!percent || amount <= 100);
         }
 
         private IntPtr ProcessMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
@@ -148,87 +328,71 @@ namespace QuantowerMoneyManagement
                 if (message == WM_INITDIALOG)
                 {
                     Interlocked.Exchange(ref dialogWindow, hwnd);
-                    if (Volatile.Read(ref cancelled) != 0)
-                    {
-                        EndDialog(hwnd, IntPtr.Zero);
-                        return new IntPtr(1);
-                    }
+                    editWindow = GetDlgItem(hwnd, EditId);
                     SetDlgItemTextW(hwnd, EditId,
                         initial?.ToString("0.##", CultureInfo.CurrentCulture) ?? "");
-                    IntPtr edit = GetDlgItem(hwnd, EditId);
-                    SendMessageW(edit, EM_LIMITTEXT, new IntPtr(18), IntPtr.Zero);
-                    SetFocus(edit);
-                    SendMessageW(edit, EM_SETSEL, IntPtr.Zero, new IntPtr(-1));
-                    return IntPtr.Zero;  // Focus was assigned explicitly.
+                    SendMessageW(editWindow, EM_LIMITTEXT, new IntPtr(18), IntPtr.Zero);
+                    SendMessageW(editWindow, WM_SETFONT, editFont, new IntPtr(1));
+                    return new IntPtr(1);
                 }
-                if (message == WM_COMMAND)
+                if (message == WM_CTLCOLOREDIT || message == WM_CTLCOLORDLG)
                 {
-                    int id = (int)(wParam.ToInt64() & 0xffff);
-                    if (id == IDOK)
-                    {
-                        var buffer = new StringBuilder(64);
-                        GetDlgItemTextW(hwnd, EditId, buffer, buffer.Capacity);
-                        const NumberStyles style = NumberStyles.AllowDecimalPoint |
-                            NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite;
-                        string value = buffer.ToString();
-                        bool parsed = decimal.TryParse(value, style, CultureInfo.CurrentCulture, out decimal amount) ||
-                            decimal.TryParse(value, style, CultureInfo.InvariantCulture, out amount);
-                        if (!parsed || amount <= 0 || decimal.Round(amount, 2) != amount ||
-                            (percent && amount > 100))
-                        {
-                            SetDlgItemTextW(hwnd, ErrorId, percent ? "Enter 0.01 to 100%" : "Positive amount, max 2 decimals");
-                            return new IntPtr(1);
-                        }
-                        if (Volatile.Read(ref cancelled) == 0) result = amount;
-                        EndDialog(hwnd, new IntPtr(1));
-                        return new IntPtr(1);
-                    }
-                    if (id == IDCANCEL)
-                    {
-                        EndDialog(hwnd, IntPtr.Zero);
-                        return new IntPtr(1);
-                    }
+                    SetTextColor(wParam, textColor);
+                    SetBkColor(wParam, backgroundColor);
+                    return brush;
+                }
+                if (message == WM_ACTIVATE && ready && (wParam.ToInt64() & 0xffff) == 0)
+                {
+                    // Click elsewhere: discard, and never leave a hidden editor.
+                    Cancel();
+                    return IntPtr.Zero;
                 }
                 if (message == WM_CLOSE || (message == CancelMessage && Volatile.Read(ref cancelled) != 0))
                 {
-                    EndDialog(hwnd, IntPtr.Zero);
+                    ready = false;
+                    DestroyWindow(hwnd);
                     return new IntPtr(1);
                 }
-                if (message == WM_NCDESTROY)
+                if (message == WM_DESTROY)
+                {
                     Interlocked.Exchange(ref dialogWindow, IntPtr.Zero);
+                    ready = false;
+                    PostQuitMessage(0);
+                }
                 return IntPtr.Zero;
             }
             catch (Exception)
             {
                 failed = true;
                 result = null;
-                EndDialog(hwnd, IntPtr.Zero);
+                Cancel();
                 return new IntPtr(1);
             }
         }
 
-        // Standard Win32 DLGTEMPLATE/DLGITEMTEMPLATE, WORD strings,
-        // DWORD-aligned items. Built-in EDIT/STATIC/BUTTON control classes.
-        private static byte[] BuildTemplate(bool percent)
+        private static uint ToColorRef(Color color) => (uint)(color.R | (color.G << 8) | (color.B << 16));
+
+        // Standard modeless tool-window template, with one EDIT child.
+        // SetWindowPos sizes the popup in screen pixels after creation.
+        private static byte[] BuildTemplate()
         {
             using var stream = new MemoryStream();
             using var writer = new BinaryWriter(stream, Encoding.Unicode, true);
-            const uint visible = 0x50000000u;               // WS_CHILD | WS_VISIBLE
-            const uint tab = 0x00010000u;                   // WS_TABSTOP
-            writer.Write(0x80C808C0u);                      // popup/caption/sysmenu, modal frame, font, center
-            writer.Write(0u);
-            writer.Write((ushort)5);
+            writer.Write(0x80800040u);  // WS_POPUP | WS_BORDER | DS_SETFONT
+            writer.Write(0x00000080u);  // WS_EX_TOOLWINDOW (no separate taskbar button)
+            writer.Write((ushort)1);
             writer.Write((short)0); writer.Write((short)0);
-            writer.Write((short)174); writer.Write((short)76);
+            writer.Write((short)70); writer.Write((short)16);
             writer.Write((ushort)0); writer.Write((ushort)0);
-            WriteText(writer, percent ? "Risk (%)" : "Risk (USD)");
-            writer.Write((ushort)9);
-            WriteText(writer, "Segoe UI");
-            Item(writer, visible, 8, 7, 158, 10, 100, 0x82, "Risk for the next entry");
-            Item(writer, visible | tab | 0x00800080u, 8, 19, 158, 15, EditId, 0x81, "");
-            Item(writer, visible, 8, 37, 158, 11, ErrorId, 0x82, "");
-            Item(writer, visible | tab | 1u, 60, 53, 50, 15, IDOK, 0x80, "OK");
-            Item(writer, visible | tab, 116, 53, 50, 15, IDCANCEL, 0x80, "Cancel");
+            WriteText(writer, "");
+            writer.Write((ushort)9); WriteText(writer, "Segoe UI");
+            while ((writer.BaseStream.Position & 3) != 0) writer.Write((byte)0);
+            writer.Write(0x50010082u);  // WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_RIGHT
+            writer.Write(0u);
+            writer.Write((short)0); writer.Write((short)0);
+            writer.Write((short)70); writer.Write((short)16);
+            writer.Write((ushort)EditId); writer.Write((ushort)0xffff); writer.Write((ushort)0x81);
+            WriteText(writer, ""); writer.Write((ushort)0);
             return stream.ToArray();
         }
 
@@ -238,26 +402,60 @@ namespace QuantowerMoneyManagement
             writer.Write((ushort)0);
         }
 
-        private static void Item(BinaryWriter writer, uint style, short x, short y, short w, short h,
-            ushort id, ushort controlClass, string title)
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeMessage
         {
-            while ((writer.BaseStream.Position & 3) != 0) writer.Write((byte)0);
-            writer.Write(style); writer.Write(0u);
-            writer.Write(x); writer.Write(y); writer.Write(w); writer.Write(h);
-            writer.Write(id); writer.Write((ushort)0xffff); writer.Write(controlClass);
-            WriteText(writer, title);
-            writer.Write((ushort)0);
+            public IntPtr Window;
+            public uint Message;
+            public IntPtr WParam, LParam;
+            public uint Time;
+            public NativePoint Point;
+            public uint Private;
         }
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr DialogProcedure(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        private static extern IntPtr DialogBoxIndirectParamW(IntPtr instance, IntPtr template, IntPtr owner,
+        private static extern IntPtr CreateDialogIndirectParamW(IntPtr instance, IntPtr template, IntPtr owner,
             DialogProcedure callback, IntPtr parameter);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern IntPtr GetModuleHandleW(string module);
         [DllImport("user32.dll")]
-        private static extern bool EndDialog(IntPtr dialog, IntPtr result);
+        private static extern bool DestroyWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out NativePoint point);
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(NativePoint point);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr window, out NativeRect rectangle);
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr window, out NativeRect rectangle);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetFocus();
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetThreadDpiAwarenessContext();
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr window, int command);
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+        [DllImport("user32.dll")]
+        private static extern bool MoveWindow(IntPtr window, int x, int y, int width, int height, bool repaint);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern bool SetDlgItemTextW(IntPtr dialog, int id, string text);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -270,6 +468,28 @@ namespace QuantowerMoneyManagement
         private static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll", ExactSpelling = true)]
         private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern int GetMessageW(out NativeMessage message, IntPtr window, uint min, uint max);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern bool IsDialogMessageW(IntPtr dialog, ref NativeMessage message);
+        [DllImport("user32.dll")]
+        private static extern bool TranslateMessage(ref NativeMessage message);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern IntPtr DispatchMessageW(ref NativeMessage message);
+        [DllImport("user32.dll")]
+        private static extern void PostQuitMessage(int exitCode);
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateSolidBrush(uint color);
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll")]
+        private static extern uint SetTextColor(IntPtr dc, uint color);
+        [DllImport("gdi32.dll")]
+        private static extern uint SetBkColor(IntPtr dc, uint color);
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr CreateFontW(int height, int width, int escapement, int orientation,
+            int weight, uint italic, uint underline, uint strikeout, uint charSet, uint outputPrecision,
+            uint clipPrecision, uint quality, uint pitchAndFamily, string faceName);
     }
 
     public sealed class QuantowerMoneyManagement : Indicator
@@ -330,6 +550,7 @@ namespace QuantowerMoneyManagement
         private bool percentMode;
         private decimal? riskBudget;
         private RiskInputDialog riskDialog;
+        private Rectangle editingField;
         private bool refreshRequested;
         private string inputStatus = "";
 
@@ -400,20 +621,39 @@ namespace QuantowerMoneyManagement
         {
             RiskInputDialog dialog = riskDialog;
             riskDialog = null;
+            editingField = Rectangle.Empty;
             dialog?.Cancel();
         }
 
-        private void OpenRiskDialog()
+        private void OpenRiskDialog(Point point)
         {
             if (riskDialog != null) return;
             inputStatus = "";
-            var dialog = new RiskInputDialog(percentMode, riskBudget, RiskDialogCompleted);
+            ResolvePalette();
+            RiskInputDialog dialog = RiskInputDialog.TryCreate(percentMode, riskBudget, point, riskButton,
+                effectiveTextColor, effectiveSelectedColor, RiskDialogCompleted, RiskDialogInvalid);
+            if (dialog == null)
+            {
+                inputStatus = "Risk editor unavailable";
+                return;
+            }
+            editingField = riskButton;
             riskDialog = dialog;
             try { dialog.Start(); }
             catch (Exception)
             {
-                riskDialog = null;
+                CancelRiskDialog();
                 inputStatus = "Risk editor unavailable";
+            }
+        }
+
+        private void RiskDialogInvalid(RiskInputDialog dialog)
+        {
+            lock (ui)
+            {
+                if (!active || !ReferenceEquals(dialog, riskDialog)) return;
+                inputStatus = percentMode ? "Enter 0.01 to 100%" : "Enter a positive risk";
+                refreshRequested = true;
             }
         }
 
@@ -425,6 +665,7 @@ namespace QuantowerMoneyManagement
             {
                 if (!active || !ReferenceEquals(dialog, riskDialog)) return;
                 riskDialog = null;
+                editingField = Rectangle.Empty;
                 if (value.HasValue && !failed)
                 {
                     riskBudget = value;
@@ -479,13 +720,14 @@ namespace QuantowerMoneyManagement
                 }
 
                 Point point = e.Location;
-                // While the separate editor is open, panel/line interactions
-                // are ignored. Closing/cancelling it restores the prior state.
+                // A chart click outside the active field cancels the draft.
+                // Consume that chart event; never use it to initiate another MM action.
                 if (riskDialog != null)
                 {
-                    if (panel.Contains(point) || handle.Contains(point) ||
-                        entryHandle.Contains(point) || rewardHandle.Contains(point))
-                        e.Handled = true;
+                    CancelRiskDialog();
+                    inputStatus = "";
+                    e.Handled = true;
+                    e.NeedRedraw = true;
                     return;
                 }
 
@@ -504,7 +746,7 @@ namespace QuantowerMoneyManagement
                 }
                 else if (riskButton.Contains(point))
                 {
-                    OpenRiskDialog();
+                    OpenRiskDialog(point);
                     e.Handled = true;
                     e.NeedRedraw = true;
                 }
@@ -983,7 +1225,11 @@ namespace QuantowerMoneyManagement
 
                 Rectangle r = args.Rectangle;
                 ClearHitTargets();
-                if (r.Width < 430 || r.Height < 290) return;
+                if (r.Width < 430 || r.Height < 290)
+                {
+                    CancelRiskDialog();
+                    return;
+                }
 
                 Graphics g = args.Graphics;
                 float requestedScale = Math.Clamp(g.DpiX / 96f, 1f, 2f);
@@ -1016,6 +1262,13 @@ namespace QuantowerMoneyManagement
                 usdButton = new Rectangle(valueX, y + U(69), half, U(26));
                 percentButton = new Rectangle(valueX + half + U(4), y + U(69), valueW - half - U(4), U(26));
                 riskButton = new Rectangle(valueX, y + U(100), valueW, U(28));
+                // No stale overlay after the chart is resized, moved or re-laid out.
+                if (riskDialog != null &&
+                    (editingField != riskButton || !riskDialog.OwnerUnchanged()))
+                {
+                    CancelRiskDialog();
+                    inputStatus = "";
+                }
 
                 // Handles use separate lanes so equal/nearby prices can be moved
                 // independently. Draw the stop handle last, keeping its priority clear.
@@ -1039,7 +1292,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4", font, text,
+                DrawCell(g, "MM v0.4.1", font, text,
                     new Rectangle(x + U(24), y + U(3), button.Left - x - U(28), U(30)), layout.Near);
                 DrawButton(g, button, "SL", font, text, double.IsFinite(stopPrice) ? selected : background, border, layout);
                 DrawButton(g, rewardButton, rewardEnabled ? "[RR]" : "RR", font, text,
