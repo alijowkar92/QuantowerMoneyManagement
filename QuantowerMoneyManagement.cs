@@ -1,9 +1,12 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.9).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.10).
 // No order submission, modification or cancellation.
-// Estimates for ONE new Market or Pending (Limit or Stop) entry only. No account/day authorization.
-// Account diagnostics are read-only and user-triggered. No Balance-to-Equity
-// conversion; percent sizing remains disabled. Daily risk, existing positions/
-// orders, and P95 execution sampling are not yet integrated or validated.
+// Estimates for ONE new Market or Pending (Limit or Stop) entry only. No order authorization.
+// Account/SL diagnostics are read-only. No Balance-to-Equity conversion;
+// percent sizing remains disabled. SL coverage uses a throttled SDK-cache
+// snapshot, not broker confirmation. Real Rithmic mapping, account state,
+// SL execution/recovery and P95 latency are not yet validated.
+// Daily Loss and independent aggregate Netting-risk/average-price calculation
+// are outside the approved scope. No automatic changes to stops or positions.
 // Commission defaults: Tradeify published round-trip fees, 2026-10-17.
 // https://help.tradeify.co/en/articles/10468315-trading-commission-fees
 // These are editable estimates, not live account-specific fees. Slippage remains a separate input.
@@ -242,6 +245,200 @@ namespace QuantowerMoneyManagement
             {
                 return StatusOnly("Account data unavailable", diagnostic);
             }
+        }
+    }
+
+    // Read-only coverage diagnostics. The current platform cache is neither
+    // a broker acknowledgement nor an execution guarantee. No risk budget,
+    // combined entry price or order submission is calculated here.
+    internal static class StopCoverageProbe
+    {
+        internal const string Unknown = "SL unchecked";
+        internal const string NoAccount = "Account unchecked";
+        internal const string Unlinked = "SL not linked";
+        internal const string StateUnknown = "SL state unchecked";
+        internal const string NoPosition = "";
+        internal const string QuantityUnknown = "SL qty unchecked";
+        internal const string Partial = "SL undercovered";
+        internal const string Excess = "SL overcovered";
+        internal const string DifferentPrices = "SL prices differ";
+        internal const string DirectionMismatch = "SL side mismatch";
+
+        internal readonly struct Result
+        {
+            internal readonly string Warning;
+            internal readonly bool? PositionLong;
+            internal readonly double StopPrice;
+            internal Result(string warning, bool? positionLong = null, double stopPrice = double.NaN)
+            {
+                Warning = warning;
+                PositionLong = positionLong;
+                StopPrice = stopPrice;
+            }
+        }
+
+        // Futures lots must be whole, finite and nonnegative. Never round a
+        // fractional/missing quantity into apparently valid coverage.
+        internal static bool WholePositive(double value) =>
+            double.IsFinite(value) && value > 0 && value <= int.MaxValue &&
+            value == Math.Truncate(value);
+
+        internal static string QuantityWarning(double open, double covered)
+        {
+            if (!WholePositive(open) || !double.IsFinite(covered) || covered < 0 ||
+                covered != Math.Truncate(covered)) return QuantityUnknown;
+            if (covered < open) return Partial;
+            if (covered > open) return Excess;
+            return "";
+        }
+
+        internal static bool SamePrice(double first, double second) =>
+            double.IsFinite(first) && double.IsFinite(second) &&
+            first > 0 && second > 0 && Math.Abs(first - second) <= 0.0000001;
+
+        // Only a candidate "Opened" status from the SDK cache is recognized.
+        // Never infer that other, pending or unfamiliar states are working.
+        // Exact Rithmic status mapping and data completeness require a demo.
+        internal static bool OpenCandidate(string state) =>
+            string.Equals(state, "Opened", StringComparison.Ordinal);
+
+        internal static string PreviewWarning(Result result, bool? proposedLong, double proposedStop)
+        {
+            if (!string.IsNullOrEmpty(result.Warning)) return result.Warning;
+            if (!result.PositionLong.HasValue) return "";
+            if (proposedLong.HasValue && proposedLong.Value != result.PositionLong.Value)
+                return "Opposite entry | check";
+            if (double.IsFinite(proposedStop) && !SamePrice(result.StopPrice, proposedStop))
+                return "SL differs from live";
+            return "";
+        }
+
+        // Identity is connection + explicit account + exact contract ID, not
+        // symbol root, account name or the first available account.
+        private static bool SameIdentity(string id, string conn, string symbolId,
+            Account account, Symbol symbol) =>
+            account != null && symbol != null &&
+            AccountProbe.SameIdentity(id, conn, account.Id, account.ConnectionId) &&
+            string.Equals(symbol.ConnectionId, conn, StringComparison.Ordinal) &&
+            string.Equals(symbol.Id, symbolId, StringComparison.Ordinal);
+
+        private static bool UsableIdentity(Account account, Symbol symbol) =>
+            account != null && symbol != null && !string.IsNullOrEmpty(account.Id) &&
+            !string.IsNullOrEmpty(account.ConnectionId) && !string.IsNullOrEmpty(symbol.Id) &&
+            !string.IsNullOrEmpty(symbol.ConnectionId);
+
+        // Executed on a throttled chart repaint only. No history, requests,
+        // new timers, order mutations, logs or trading callbacks.
+        internal static Result Capture(Account selected, Symbol symbol)
+        {
+            try
+            {
+                if (selected == null) return new Result(NoAccount);
+                if (!UsableIdentity(selected, symbol) ||
+                    !string.Equals(selected.ConnectionId, symbol.ConnectionId, StringComparison.Ordinal) ||
+                    symbol.Connection == null || symbol.Connection.State != ConnectionState.Connected)
+                    return new Result(Unknown);
+
+                string id = selected.Id, conn = selected.ConnectionId, symbolId = symbol.Id;
+                var accounts = Core.Instance.Accounts;
+                if (accounts == null || accounts.Length > 2048) return new Result(Unknown);
+                int accountMatches = 0;
+                foreach (Account a in accounts)
+                    if (a != null && AccountProbe.SameIdentity(id, conn, a.Id, a.ConnectionId))
+                        accountMatches++;
+                if (accountMatches != 1) return new Result(Unknown);
+
+                var positions = Core.Instance.Positions;
+                if (positions == null || positions.Length > 2048) return new Result(Unknown);
+                Position position = null;
+                foreach (Position p in positions)
+                {
+                    if (p == null) return new Result(Unknown);
+                    if (!string.Equals(p.ConnectionId, conn, StringComparison.Ordinal)) continue;
+                    if (!UsableIdentity(p.Account, p.Symbol)) return new Result(Unknown);
+                    if (!SameIdentity(id, conn, symbolId, p.Account, p.Symbol)) continue;
+                    if (position != null) return new Result("Position ambiguous");
+                    position = p;
+                }
+                // Empty cache is not proof of a flat account. This is only
+                // a read-only preview; never use it to authorize an entry.
+                if (position == null) return new Result(NoPosition);
+                if (string.IsNullOrEmpty(position.Id) ||
+                    !WholePositive(position.Quantity)) return new Result(QuantityUnknown);
+                if (position.Side != Side.Buy && position.Side != Side.Sell) return new Result(Unknown);
+
+                string positionId = position.Id;
+                double open = position.Quantity;
+                Side side = position.Side;
+                bool isLong = side == Side.Buy;
+                Order linked = position.StopLoss;
+                string linkedId = linked?.Id;
+                // Require a direct SDK SL relation for the common stop.
+                // A chart line, an unrelated sell/buy stop, or an order
+                // holder attached to an unfilled entry is not coverage.
+                if (string.IsNullOrEmpty(linkedId)) return new Result(Unlinked, isLong);
+                if (!string.Equals(linked.ConnectionId, conn, StringComparison.Ordinal) ||
+                    !SameIdentity(id, conn, symbolId, linked.Account, linked.Symbol))
+                    return new Result(Unknown, isLong);
+                double stop = linked.TriggerPrice;
+                if (!SamePrice(stop, stop)) return new Result(Unknown, isLong);
+
+                var orders = Core.Instance.Orders;
+                if (orders == null || orders.Length > 2048) return new Result(Unknown, isLong);
+                var seen = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+                bool primaryFound = false;
+                double covered = 0;
+                foreach (Order order in orders)
+                {
+                    if (order == null) return new Result(Unknown, isLong);
+                    if (!string.Equals(order.ConnectionId, conn, StringComparison.Ordinal)) continue;
+                    if (!UsableIdentity(order.Account, order.Symbol)) return new Result(Unknown, isLong);
+                    if (!SameIdentity(id, conn, symbolId, order.Account, order.Symbol)) continue;
+
+                    bool primary = string.Equals(order.Id, linkedId, StringComparison.Ordinal);
+                    bool byPosition = string.Equals(order.PositionId, positionId, StringComparison.Ordinal);
+                    bool stopType = string.Equals(order.OrderTypeId, OrderType.Stop, StringComparison.Ordinal);
+                    if (!primary && !byPosition)
+                    {
+                        // An opposite, unlinked stop may be an independent
+                        // entry or a closing order. Never count it or silently
+                        // certify coverage while the link is ambiguous.
+                        if ((stopType || string.Equals(order.OrderTypeId, OrderType.StopLimit, StringComparison.Ordinal)) &&
+                            order.Side != side) return new Result("Other SL unchecked", isLong);
+                        continue;
+                    }
+                    if (!stopType)
+                    {
+                        if (primary || !string.Equals(order.OrderTypeId, OrderType.Limit, StringComparison.Ordinal))
+                            return new Result("SL type unchecked", isLong);
+                        continue; // Plain limit exits are not SL coverage.
+                    }
+                    if (!string.IsNullOrEmpty(order.PositionId) && !byPosition)
+                        return new Result(Unknown, isLong);
+                    if (string.IsNullOrEmpty(order.Id) || !seen.Add(order.Id))
+                        return new Result(Unknown, isLong);
+                    if (!OpenCandidate(order.Status.ToString())) return new Result(StateUnknown, isLong);
+                    if (order.Side != (isLong ? Side.Sell : Side.Buy))
+                        return new Result(DirectionMismatch, isLong);
+                    if (!SamePrice(order.TriggerPrice, stop)) return new Result(DifferentPrices, isLong);
+                    double remaining = order.RemainingQuantity;
+                    if (!WholePositive(remaining)) return new Result(QuantityUnknown, isLong);
+                    covered += remaining;
+                    if (primary) primaryFound = true;
+                }
+                if (!primaryFound) return new Result(StateUnknown, isLong);
+
+                // Reject obvious changes across the non-atomic cache read.
+                // Even an equal quantity here is not an authoritative live check.
+                if (symbol.Connection == null || symbol.Connection.State != ConnectionState.Connected ||
+                    position.Quantity != open || position.Side != side ||
+                    !string.Equals(position.StopLoss?.Id, linkedId, StringComparison.Ordinal) ||
+                    !SamePrice(position.StopLoss?.TriggerPrice ?? double.NaN, stop))
+                    return new Result(Unknown, isLong);
+
+                return new Result(QuantityWarning(open, covered), isLong, stop);
+            }
+            catch (Exception) { return new Result(Unknown); }
         }
     }
 
@@ -1015,6 +1212,61 @@ namespace QuantowerMoneyManagement
             return accountProbeStatus;
         }
 
+        // Independent, low-frequency preview diagnostic. A cache entry cannot
+        // survive a symbol/account edit or a visible connection failure.
+        // Avoid scans during mouse drags and never force chart repaints.
+        private const long CoverageSampleMs = 1000;
+        private Account coverageAccount;
+        private Symbol coverageSymbol;
+        private long coverageReadAt;
+        private bool coverageRead;
+        private StopCoverageProbe.Result coverageResult;
+
+        private void ResetCoverage()
+        {
+            coverageAccount = null;
+            coverageSymbol = null;
+            coverageRead = false;
+            coverageReadAt = 0;
+            coverageResult = default;
+        }
+
+        private string CoverageWarning(bool? proposedLong, long now)
+        {
+            Account selected = ReadOnlyAccount;
+            Symbol symbol = Symbol;
+            if (!ReferenceEquals(coverageAccount, selected) ||
+                !ReferenceEquals(coverageSymbol, symbol))
+            {
+                ResetCoverage();
+                coverageAccount = selected;
+                coverageSymbol = symbol;
+            }
+            if (selected == null) return StopCoverageProbe.NoAccount;
+            try
+            {
+                if (symbol?.Connection == null ||
+                    symbol.Connection.State != ConnectionState.Connected)
+                {
+                    coverageRead = false;
+                    return StopCoverageProbe.Unknown;
+                }
+            }
+            catch (Exception)
+            {
+                coverageRead = false;
+                return StopCoverageProbe.Unknown;
+            }
+            if (!coverageRead || now < coverageReadAt || now - coverageReadAt >= CoverageSampleMs)
+            {
+                if (drag != DragTarget.None) return StopCoverageProbe.Unknown;
+                coverageResult = StopCoverageProbe.Capture(selected, symbol);
+                coverageReadAt = now;
+                coverageRead = true;
+            }
+            return StopCoverageProbe.PreviewWarning(coverageResult, proposedLong, stopPrice);
+        }
+
         private Symbol quoteSymbol;
         private QuoteFeed quoteFeed;
         private readonly MarketEstimateDisplay marketDisplay = new MarketEstimateDisplay();
@@ -1131,6 +1383,7 @@ namespace QuantowerMoneyManagement
             probedAccount = null;
             probedSymbol = null;
             accountProbeStatus = AccountProbe.NotChecked;
+            ResetCoverage();
             panelPositionSet = false;
             panelCollapsed = false;
             panelOffset = Point.Empty;
@@ -1617,8 +1870,9 @@ namespace QuantowerMoneyManagement
         }
 
         private string Preview(out int? quantity, out string ratioText, out string rewardStatus,
-            out string marketIssue, out bool marketQuoteUnavailable)
+            out string marketIssue, out bool marketQuoteUnavailable, out bool? proposedLong)
         {
+            proposedLong = null;
             marketQuoteUnavailable = false;
             quantity = null;
             ratioText = rewardEnabled ? "—" : "Off";
@@ -1685,6 +1939,7 @@ namespace QuantowerMoneyManagement
                     }
                 }
 
+                proposedLong = direction == "LONG";
                 double actualTick = s.GetTickSize((double)entry);
                 double actualCost = s.GetTickCost((double)entry);
                 if (!double.IsFinite(actualTick) || !double.IsFinite(actualCost) ||
@@ -2018,7 +2273,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.9", font, text,
+                DrawCell(g, "MM v0.4.10", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -2046,7 +2301,7 @@ namespace QuantowerMoneyManagement
                     displayKeySet = true;
                 }
                 string status = Preview(out int? quantity, out string rr, out string rewardStatus,
-                    out string marketIssue, out bool marketQuoteUnavailable);
+                    out string marketIssue, out bool marketQuoteUnavailable, out bool? proposedLong);
                 long now = Environment.TickCount64;
                 status = quoteDisplay.Update(status, marketIssue, pendingMode, now);
                 // No cached estimate crosses a symbol, mode, SL, Entry, TP,
@@ -2090,7 +2345,10 @@ namespace QuantowerMoneyManagement
                 DrawValueRow(g, "Risk : Reward", rr, x, y + U(198), valueX, valueW, res);
                 DrawCell(g, status, small, text, new Rectangle(x + U(7), y + U(220), w - U(14), U(17)), layout.Near);
                 DrawCell(g, rewardStatus, small, text, new Rectangle(x + U(7), y + U(237), w - U(14), U(17)), layout.Near);
-                DrawCell(g, "Preview only | Account/day unchecked", small, text,
+                string coverageWarning = CoverageWarning(proposedLong, now);
+                string footer = string.IsNullOrEmpty(coverageWarning) ? "Preview only" :
+                    "Preview only | " + coverageWarning;
+                DrawCell(g, footer, small, text,
                     new Rectangle(x + U(7), y + U(254), w - U(14), U(16)), layout.Near);
             }
         }
