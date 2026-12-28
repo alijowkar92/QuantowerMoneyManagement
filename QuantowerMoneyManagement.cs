@@ -1,6 +1,9 @@
-// Quantower Money Management — controlled Trading Simulator entry trial (build 0.4.18).
+// Quantower Money Management — controlled Trading Simulator entry trial (build 0.4.19).
 // Live is not authorized. Only Execute on a verified Simulator may submit one Market
 // request with a native absolute SL. BE/Close 50% are disabled in this trial.
+// Correlate immutable Trade and OrdersHistoryAdded records by the returned
+// exact OrderId; terminal history is cumulative, never a sum of history rows.
+// A confirmed entry fill is distinct from explicitly linked SL coverage.
 // TEST left-click ownership is separate from eligibility. Even a rejected or
 // cancelled gesture consumes its observed release; native capture/dispatch
 // behavior still requires validation in Quantower. Outside the Simulator, clicks remain TEST-only.
@@ -821,20 +824,156 @@ namespace QuantowerMoneyManagement
         private readonly record struct Fill(string Id, string OrderId, string PositionId, Side Side,
             double Quantity, double Price);
 
-        // Attach BEFORE PlaceOrder; some fills can occur before it returns.
-        // Keep only small immutable records, never call trading APIs from an event.
+        private readonly record struct HistoryRow(string Id, string PositionId, string TypeId, Side Side,
+            OrderStatus Status, double Total, double Filled, double Average);
+
+        private readonly record struct TradeEvidence(int Quantity, decimal Average, string PositionId,
+            bool Missing, bool Conflict)
+        {
+            internal bool Complete(int requested) => !Missing && !Conflict && Quantity == requested;
+        }
+
+        private readonly record struct HistoryEvidence(bool Confirmed, int Quantity, decimal Average,
+            string PositionId, bool OtherActivity, string Issue);
+
+        // A sell quantity may be represented as signed or unsigned by the
+        // Simulator. Never accept negative BUY quantities or fractional lots.
+        private static bool PositiveLots(double raw, Side side, out int lots)
+        {
+            lots = 0;
+            if ((side != Side.Buy && side != Side.Sell) || (raw < 0 && side != Side.Sell) ||
+                !StopCoverageProbe.WholePositive(Math.Abs(raw))) return false;
+            lots = (int)Math.Abs(raw);
+            return true;
+        }
+
+        private static bool MergePositionId(ref string known, string value)
+        {
+            if (string.IsNullOrEmpty(value)) return true;
+            if (string.IsNullOrEmpty(known)) { known = value; return true; }
+            return string.Equals(known, value, StringComparison.Ordinal);
+        }
+
+        // Missing identifiers do not invent fills or establish a position
+        // relationship. A positively contradictory record remains a conflict;
+        // terminal order history can attest the order independently.
+        private static TradeEvidence ReadTrades(List<Fill> fills, bool unavailable,
+            string orderId, Side side, int requested)
+        {
+            if (unavailable || string.IsNullOrEmpty(orderId)) return new TradeEvidence(0, 0m, null, true, false);
+            int quantity = 0;
+            string pid = null;
+            bool missing = false;
+            decimal notional = 0m;
+            var unique = new Dictionary<string, Fill>(StringComparer.Ordinal);
+            foreach (Fill f in fills)
+            {
+                if (string.IsNullOrEmpty(f.OrderId)) { missing = true; continue; }
+                if (!string.Equals(f.OrderId, orderId, StringComparison.Ordinal) || f.Side != side ||
+                    !PositiveLots(f.Quantity, side, out int q) || !StopCoverageProbe.SamePrice(f.Price, f.Price) || f.Price >= (double)decimal.MaxValue / int.MaxValue)
+                    return new TradeEvidence(quantity, 0m, pid, missing, true);
+                if (string.IsNullOrEmpty(f.Id)) { missing = true; continue; }
+                if (unique.TryGetValue(f.Id, out Fill previous))
+                {
+                    // A repeated event can enrich a previously missing PositionId.
+                    // It may not change actual fill identity, side, quantity or price.
+                    if (!PositiveLots(previous.Quantity, side, out int previousLots) ||
+                        previousLots != q || previous.Price != f.Price ||
+                        !MergePositionId(ref pid, f.PositionId))
+                        return new TradeEvidence(quantity, 0m, pid, missing, true);
+                    continue;
+                }
+                unique.Add(f.Id, f);
+                if (!MergePositionId(ref pid, f.PositionId) || q > requested - quantity)
+                    return new TradeEvidence(quantity, 0m, pid, missing, true);
+                // Missing PositionId is not a missing/excess execution. It
+                // limits position attribution only, independently of OrderId.
+                quantity += q;
+                notional += (decimal)f.Price * q;
+            }
+            return new TradeEvidence(quantity, quantity > 0 ? notional / quantity : 0m, pid, missing, false);
+        }
+
+        // Order history emits cumulative snapshots (Opened, Partial, Filled),
+        // not individual executions. An exact matching Filled row must contain
+        // the complete requested total and filled quantity and a valid price.
+        // Out-of-order/identical history snapshots are not additional fills.
+        private static HistoryEvidence ReadHistory(List<HistoryRow> rows, bool unavailable,
+            string orderId, Side side, int requested)
+        {
+            if (unavailable || string.IsNullOrEmpty(orderId))
+                return new HistoryEvidence(false, 0, 0m, null, true, "History unchecked");
+            bool confirmed = false, other = false, rejected = false;
+            string pid = null;
+            decimal average = 0m;
+            foreach (HistoryRow h in rows)
+            {
+                if (!string.Equals(h.Id, orderId, StringComparison.Ordinal))
+                {
+                    // A native unopened/working Stop is expected. Another
+                    // executed order (even the SL) changes the scoped position.
+                    if (!string.Equals(h.TypeId, OrderType.Stop, StringComparison.Ordinal) ||
+                        h.Status == OrderStatus.Filled || h.Status == OrderStatus.PartiallyFilled ||
+                        (double.IsFinite(h.Filled) && h.Filled != 0)) other = true;
+                    continue;
+                }
+                if (h.Side != side || !string.Equals(h.TypeId, OrderType.Market, StringComparison.Ordinal))
+                    return new HistoryEvidence(false, 0, 0m, null, other, "History conflict");
+                // Earlier snapshots may omit quantities. They never confirm
+                // a fill; only reject positively inconsistent quantities.
+                if (h.Status != OrderStatus.Filled && !double.IsNaN(h.Total) && h.Total != 0 &&
+                    (!PositiveLots(h.Total, side, out int earlierTotal) || earlierTotal != requested))
+                    return new HistoryEvidence(false, 0, 0m, null, other, "History qty unchecked");
+                if (h.Status == OrderStatus.Cancelled || h.Status == OrderStatus.Refused)
+                {
+                    rejected = true;
+                    continue;
+                }
+                if (h.Status == OrderStatus.Opened || h.Status == OrderStatus.PartiallyFilled)
+                {
+                    if (!double.IsNaN(h.Filled) && h.Filled != 0 &&
+                        (!PositiveLots(h.Filled, side, out int partial) || partial >= requested))
+                        return new HistoryEvidence(false, 0, 0m, null, other, "History qty unchecked");
+                    if (!MergePositionId(ref pid, h.PositionId))
+                        return new HistoryEvidence(false, 0, 0m, null, other, "History conflict");
+                    continue;
+                }
+                if (h.Status != OrderStatus.Filled)
+                    return new HistoryEvidence(false, 0, 0m, null, other, "History unchecked");
+                if (!PositiveLots(h.Total, side, out int total) || total != requested ||
+                    !PositiveLots(h.Filled, side, out int full) || full != requested ||
+                    !StopCoverageProbe.SamePrice(h.Average, h.Average) || h.Average >= (double)decimal.MaxValue)
+                    return new HistoryEvidence(false, 0, 0m, null, other, "History fill unchecked");
+                decimal nextAverage = (decimal)h.Average;
+                if ((confirmed && Math.Abs(average - nextAverage) > 0.0000001m) ||
+                    !MergePositionId(ref pid, h.PositionId))
+                    return new HistoryEvidence(false, 0, 0m, null, other, "History conflict");
+                average = nextAverage;
+                confirmed = true;
+            }
+            if (rejected) return new HistoryEvidence(false, 0, 0m, null, other,
+                confirmed ? "History conflict" : "History not filled");
+            return new HistoryEvidence(confirmed, confirmed ? requested : 0, average, pid, other, "");
+        }
+
+        // Attach both handlers BEFORE PlaceOrder; synchronous responses can
+        // arrive before its returned OrderId. Two bounded immutable buffers,
+        // no history requests, network calls or trading calls from an event.
         private sealed class FillCollector : IDisposable
         {
             private readonly Account account;
             private readonly Symbol symbol;
             private readonly object gate = new object();
             private readonly List<Fill> fills = new();
-            private bool invalid, closed;
+            private readonly List<HistoryRow> history = new();
+            private bool tradeUnavailable, historyUnavailable, closed;
 
             internal FillCollector(Account a, Symbol s)
             {
                 account = a; symbol = s;
                 Core.Instance.TradeAdded += OnTrade;
+                try { Core.Instance.OrdersHistoryAdded += OnHistory; }
+                catch { Core.Instance.TradeAdded -= OnTrade; throw; }
             }
 
             private void OnTrade(Trade t)
@@ -845,51 +984,46 @@ namespace QuantowerMoneyManagement
                     var f = new Fill(t.Id, t.OrderId, t.PositionId, t.Side, t.Quantity, t.Price);
                     lock (gate)
                     {
-                        if (closed || invalid) return;
-                        if (fills.Count >= MaxFillEvents) { invalid = true; return; }
+                        if (closed || tradeUnavailable) return;
+                        if (fills.Count >= MaxFillEvents) { tradeUnavailable = true; return; }
                         fills.Add(f);
                     }
                 }
-                catch (Exception) { lock (gate) invalid = true; }
+                catch (Exception) { lock (gate) tradeUnavailable = true; }
             }
 
-            internal bool Snapshot(string orderId, Side side, int requested, out int quantity,
-                out string positionId, out decimal average)
+            private void OnHistory(OrderHistory h)
             {
-                quantity = 0; positionId = null; average = 0m;
+                try
+                {
+                    if (!SameScope(account, symbol, h)) return;
+                    var row = new HistoryRow(h.Id, h.PositionId, h.OrderTypeId, h.Side, h.Status,
+                        h.TotalQuantity, h.FilledQuantity, h.AverageFillPrice);
+                    lock (gate)
+                    {
+                        if (closed || historyUnavailable) return;
+                        if (history.Count >= MaxFillEvents) { historyUnavailable = true; return; }
+                        history.Add(row);
+                    }
+                }
+                catch (Exception) { lock (gate) historyUnavailable = true; }
+            }
+
+            internal void Snapshot(string orderId, Side side, int requested,
+                out TradeEvidence trade, out HistoryEvidence order)
+            {
                 lock (gate)
                 {
-                    if (invalid || string.IsNullOrEmpty(orderId)) return false;
-                    var unique = new Dictionary<string, Fill>(StringComparer.Ordinal);
-                    decimal notional = 0m;
-                    foreach (Fill f in fills)
-                    {
-                        // Any other fill in this scope during the experiment
-                        // makes exclusively matching the position unsafe.
-                        if (!string.Equals(f.OrderId, orderId, StringComparison.Ordinal) || f.Side != side ||
-                            string.IsNullOrEmpty(f.Id) || string.IsNullOrEmpty(f.PositionId) ||
-                            !StopCoverageProbe.WholePositive(Math.Abs(f.Quantity)) ||
-                            (f.Quantity < 0 && side != Side.Sell) ||
-                            !StopCoverageProbe.SamePrice(f.Price, f.Price)) return false;
-                        if (unique.TryGetValue(f.Id, out Fill previous))
-                        { if (!previous.Equals(f)) return false; continue; }
-                        unique.Add(f.Id, f);
-                        if (positionId == null) positionId = f.PositionId;
-                        else if (!string.Equals(positionId, f.PositionId, StringComparison.Ordinal)) return false;
-                        int q = (int)Math.Abs(f.Quantity);
-                        if (q > requested - quantity) return false;
-                        quantity += q;
-                        notional += (decimal)f.Price * q;
-                    }
-                    if (quantity > 0) average = notional / quantity;
-                    return true;
+                    trade = ReadTrades(fills, tradeUnavailable, orderId, side, requested);
+                    order = ReadHistory(history, historyUnavailable, orderId, side, requested);
                 }
             }
 
             public void Dispose()
             {
                 lock (gate) closed = true;
-                Core.Instance.TradeAdded -= OnTrade;
+                try { Core.Instance.OrdersHistoryAdded -= OnHistory; }
+                finally { Core.Instance.TradeAdded -= OnTrade; }
             }
         }
 
@@ -916,15 +1050,21 @@ namespace QuantowerMoneyManagement
                 if (p != null) return "Position ambiguous";
                 p = candidate;
             }
-            if (p == null || !string.Equals(p.Id, positionId, StringComparison.Ordinal) ||
-                p.Quantity != quantity || p.Side != side || !double.IsFinite(p.OpenPrice) ||
+            bool entryLinked = !string.IsNullOrEmpty(positionId);
+            if (p == null || string.IsNullOrEmpty(p.Id) ||
+                (entryLinked && !string.Equals(p.Id, positionId, StringComparison.Ordinal)) ||
+                p.Side != side || !PositiveLots(p.Quantity, side, out int openLots) ||
+                openLots != quantity || !double.IsFinite(p.OpenPrice) ||
                 Math.Abs(p.OpenPrice - (double)average) > 0.0000001) return "Position unchecked";
+            // A read-only independent check of the actual scoped position.
+            // Its Id resolves SL links only; it is NOT assigned to the entry.
+            string observedPositionId = p.Id;
             if (p.TakeProfit != null) return "Extra order";
             Order direct = p.StopLoss;
             string directId = direct?.Id;
             if (direct != null && (!SameScope(a, s, direct) || string.IsNullOrEmpty(directId) ||
                 (!string.IsNullOrEmpty(direct.PositionId) &&
-                    !string.Equals(direct.PositionId, positionId, StringComparison.Ordinal)))) return "SL unlinked";
+                    !string.Equals(direct.PositionId, observedPositionId, StringComparison.Ordinal)))) return "SL unlinked";
             int covered = 0;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (Order o in orders)
@@ -937,22 +1077,70 @@ namespace QuantowerMoneyManagement
                     o.Status != OrderStatus.Opened || o.Side != (side == Side.Buy ? Side.Sell : Side.Buy))
                     return "Working orders unchecked";
                 if (string.IsNullOrEmpty(o.Id) || !seen.Add(o.Id)) return "SL ID unchecked";
-                bool positionLink = string.Equals(o.PositionId, positionId, StringComparison.Ordinal);
+                bool positionLink = string.Equals(o.PositionId, observedPositionId, StringComparison.Ordinal);
                 bool directLink = !string.IsNullOrEmpty(directId) &&
                     string.Equals(o.Id, directId, StringComparison.Ordinal);
                 if ((!positionLink && !directLink) ||
                     (!string.IsNullOrEmpty(o.PositionId) && !positionLink)) return "SL unlinked";
                 if (!StopCoverageProbe.SamePrice(o.TriggerPrice, stop)) return "SL price differs";
-                if (!StopCoverageProbe.WholePositive(o.RemainingQuantity)) return "SL qty unchecked";
-                int q = (int)o.RemainingQuantity;
+                if (!PositiveLots(o.RemainingQuantity, o.Side, out int q)) return "SL qty unchecked";
                 if (q > quantity - covered) return "SL overcovered";
                 covered += q; legs++;
             }
             if (direct != null && !seen.Contains(directId)) return "SL unlinked";
-            if (!ExactSimulator(a, s) || p.Quantity != quantity || p.Side != side ||
-                !string.Equals(p.Id, positionId, StringComparison.Ordinal) || p.TakeProfit != null ||
+            if (!ExactSimulator(a, s) || p.Side != side ||
+                !PositiveLots(p.Quantity, side, out int latestLots) || latestLots != quantity ||
+                !string.Equals(p.Id, observedPositionId, StringComparison.Ordinal) || p.TakeProfit != null ||
                 !string.Equals(p.StopLoss?.Id, directId, StringComparison.Ordinal)) return "State changed";
-            return covered == quantity && legs > 0 ? "" : "SL undercovered";
+            if (covered != quantity || legs == 0) return "SL undercovered";
+            return entryLinked ? "" : "Entry PosId missing";
+        }
+
+        // A terminal history record and a Trade collection are independent
+        // evidence sources for the entry order, not proof of SL ownership.
+        // Keep explicit conflicting identities/quantities fail-closed. A
+        // missing TradeId/OrderId does not negate proven terminal history.
+        private static string Reconcile(Account a, Symbol s, Side side, int quantity, double stop,
+            TradeEvidence trade, HistoryEvidence order, out bool complete)
+        {
+            complete = false;
+            string prefix;
+            string pid;
+            decimal average;
+            if (order.Confirmed)
+            {
+                prefix = "Hist " + order.Quantity + "/" + quantity + " | ";
+                if (order.OtherActivity) return prefix + "Other order";
+                if (trade.Conflict) return prefix + "Trade conflict";
+                if (trade.Quantity == quantity && Math.Abs(order.Average - trade.Average) > 0.0000001m)
+                    return prefix + "Price conflict";
+                pid = order.PositionId;
+                if (!MergePositionId(ref pid, trade.PositionId)) return prefix + "PosId conflict";
+                average = order.Average;
+            }
+            else
+            {
+                // Do not let a valid Trade snapshot override contradictory
+                // or unchecked history; it is a fallback only if history is
+                // still pending/absent and no other activity was seen.
+                if (!string.IsNullOrEmpty(order.Issue)) return order.Issue;
+                if (order.OtherActivity) return "Other order";
+                if (trade.Conflict) return "Trade conflict";
+                if (!trade.Complete(quantity)) return trade.Missing ? "Trade IDs unchecked" :
+                    "Filled " + trade.Quantity + "/" + quantity;
+                prefix = "Trade " + trade.Quantity + "/" + quantity + " | ";
+                pid = trade.PositionId;
+                average = trade.Average;
+            }
+            string coverage = Coverage(a, s, pid, side, quantity, stop, average, out int legs);
+            if (coverage.Length != 0) return prefix + coverage;
+            // Unknown scoped Trade events may indicate other activity. Even
+            // if the history and current SL match, do not claim full safety.
+            if (trade.Missing) return prefix + "Trade IDs unchecked";
+            // Prefer a terminal history snapshot when available. With only
+            // Trade evidence, keep observing until the bounded window ends.
+            complete = order.Confirmed;
+            return prefix + "SL " + legs + " leg(s)";
         }
 
         // This is the single isolated submission boundary. Both the SDK
@@ -1011,16 +1199,9 @@ namespace QuantowerMoneyManagement
                 for (int i = 0; i < ObserveIterations; i++)
                 {
                     if (!sessionActive() || !ExactSimulator(a, s)) return "Sim: connection changed";
-                    if (!collector.Snapshot(orderId, side, quantity, out int filled, out string pid, out decimal avg))
-                        return "Sim: fills ambiguous";
-                    if (filled == quantity)
-                    {
-                        string coverage = Coverage(a, s, pid, side, filled, stop, avg, out int legs);
-                        if (coverage.Length == 0)
-                            return "Sim filled " + filled + " | SL " + legs + " leg(s)";
-                        state = filled + "/" + quantity + " | " + coverage;
-                    }
-                    else state = "Filled " + filled + "/" + quantity;
+                    collector.Snapshot(orderId, side, quantity, out TradeEvidence trade, out HistoryEvidence order);
+                    state = Reconcile(a, s, side, quantity, stop, trade, order, out bool complete);
+                    if (complete) return state;
                     Thread.Sleep(ObserveIntervalMs);
                 }
                 return "Sim: " + state;
@@ -3467,7 +3648,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.18", font, text,
+                DrawCell(g, "MM v0.4.19", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
