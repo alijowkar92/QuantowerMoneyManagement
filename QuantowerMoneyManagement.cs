@@ -1,5 +1,8 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.12).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.13).
 // Three TEST-only click plans: Execute, BE, Close 50%.
+// Action-only quote diagnostics. The strict gate and preview
+// rules are unchanged; diagnostics distinguish local receipt age, source
+// time age, missing/unspecified timestamps, and unavailable quote pairs.
 // Market preview uses the latest observed valid Bid/Ask pair even if its
 // freshness is unchecked. Such estimates never authorize TEST execution.
 // Recalculate from current lines without waiting for another quote; no
@@ -759,6 +762,35 @@ namespace QuantowerMoneyManagement
             return true;
         }
 
+        // Format only an issue already produced by the strict guard, on an
+        // explicit TEST Execute click. The same snapshot and clocks are used;
+        // these ages are NOT a measured network/exchange latency.
+        internal string DescribeIssue(long now, DateTime utcNow, string issue)
+        {
+            long receiptAge = now - ReceivedAt;
+            if (issue == "Waiting for fresh quotes")
+            {
+                if (receiptAge < 0) return "Rx clock invalid";
+                if (receiptAge > AgeLimitMs) return "Rx old " + DiagnosticAge(receiptAge);
+                // The strict guard has already passed receipt age, valid
+                // Bid/Ask and known source time in this branch.
+                double sourceAge = (utcNow - SourceTime.ToUniversalTime()).TotalMilliseconds;
+                return (sourceAge < 0 ? "Src future " : "Src old ") +
+                    DiagnosticAge(Math.Abs(sourceAge)) + " | Rx " + DiagnosticAge(receiptAge);
+            }
+            if (issue == "Quote time unverified")
+            {
+                string reason = SourceTime == DateTime.MinValue ? "No src time" : "Src unzoned";
+                return reason + " | Rx " + DiagnosticAge(receiptAge);
+            }
+            return issue;
+        }
+
+        private static string DiagnosticAge(double milliseconds) =>
+            milliseconds < 100000d
+                ? Math.Ceiling(milliseconds).ToString("0", CultureInfo.InvariantCulture) + "ms"
+                : Math.Ceiling(milliseconds / 1000d).ToString("0", CultureInfo.InvariantCulture) + "s";
+
         // Preview only: an aged pair is still useful for recalculating the
         // CURRENT SL/TP geometry. Retain the strict freshness issue, never
         // pretend that the last prices represent a current executable quote.
@@ -817,14 +849,18 @@ namespace QuantowerMoneyManagement
         internal bool TryReadPreview(out double bid, out double ask, out string issue) =>
             TryReadCore(true, out bid, out ask, out issue);
 
-        private bool TryReadCore(bool previewOnly, out double bid, out double ask, out string issue)
+        internal bool TryReadDiagnostic(out double bid, out double ask, out string issue) =>
+            TryReadCore(false, out bid, out ask, out issue, true);
+
+        private bool TryReadCore(bool previewOnly, out double bid, out double ask, out string issue,
+            bool diagnostic = false)
         {
             bid = ask = double.NaN;
             if (symbol.Connection == null || symbol.Connection.State != ConnectionState.Connected)
             {
                 // Require a new observed quote after an observed disconnect.
                 lock (gate) { hasQuote = false; }
-                issue = "Waiting for connected quotes";
+                issue = diagnostic ? "Quote disconnected" : "Waiting for connected quotes";
                 return false;
             }
             QuoteSnapshot snapshot;
@@ -832,7 +868,8 @@ namespace QuantowerMoneyManagement
             {
                 if (closed || !hasQuote)
                 {
-                    issue = "Waiting for first quote";
+                    issue = diagnostic ? (closed ? "Quote slot closed" : "No quote observed") :
+                        "Waiting for first quote";
                     return false;
                 }
                 snapshot = latest;
@@ -842,6 +879,9 @@ namespace QuantowerMoneyManagement
             bool usable = previewOnly
                 ? snapshot.CanPreview(now, utcNow, out issue)
                 : snapshot.CanEstimate(now, utcNow, out issue);
+            // Change only the text, never the strict usability decision.
+            if (diagnostic && issue.Length != 0)
+                issue = snapshot.DescribeIssue(now, utcNow, issue);
             if (!usable) return false;
             bid = snapshot.Bid;
             ask = snapshot.Ask;
@@ -1571,8 +1611,9 @@ namespace QuantowerMoneyManagement
                 return "Symbol unchecked";
             if (setup.Pending && (pendingAwaitingQuote || !ReferenceEquals(pendingSymbol, s)))
                 return "Pending not ready";
-            if (!TryReadQuote(s, out double bid, out double ask, out string issue) ||
-                !string.IsNullOrEmpty(issue)) return "Quotes unchecked";
+            if (!TryReadQuoteDiagnostic(s, out double bid, out double ask, out string issue) ||
+                !string.IsNullOrEmpty(issue))
+                return string.IsNullOrEmpty(issue) ? "Quotes unchecked" : issue;
             if (!TestPlanRules.TryEntryGeometry(setup.Pending, setup.Kind, setup.Entry,
                 setup.Stop, bid, ask, out bool isLong, out decimal entry)) return "Entry not ready";
             if (!expectedLong.HasValue || isLong != expectedLong.Value) return "Direction changed";
@@ -1627,6 +1668,18 @@ namespace QuantowerMoneyManagement
             string issue = TestIssue(action);
             if (issue.Length != 0 || !testDrawn)
             {
+                // A disabled Execute remains blocked. Only if the painted
+                // setup still matches, inspect the current strict quote on
+                // this explicit click for a more specific explanation.
+                if (action == TestAction.Execute && testDrawn && issue == "Entry not ready" &&
+                    SameSetup(testDrawSetup, CurrentTestSetup()))
+                {
+                    if (!TryReadQuoteDiagnostic(testDrawSetup.Symbol, out _, out _, out string quoteIssue) ||
+                        !string.IsNullOrEmpty(quoteIssue))
+                        issue = string.IsNullOrEmpty(quoteIssue) ? "Quotes unchecked" : quoteIssue;
+                    else
+                        issue = "Quote OK | Entry blocked";
+                }
                 testFeedback = "Test blocked: " + issue;
                 return;
             }
@@ -2346,15 +2399,22 @@ namespace QuantowerMoneyManagement
         private bool TryReadMarketPreview(Symbol s, out double bid, out double ask, out string issue) =>
             ReadQuote(s, true, out bid, out ask, out issue);
 
-        private bool ReadQuote(Symbol s, bool previewOnly, out double bid, out double ask, out string issue)
+        private bool TryReadQuoteDiagnostic(Symbol s, out double bid, out double ask, out string issue) =>
+            ReadQuote(s, false, out bid, out ask, out issue, true);
+
+        private bool ReadQuote(Symbol s, bool previewOnly, out double bid, out double ask, out string issue,
+            bool diagnostic = false)
         {
             ConnectQuotes(s);
             try
             {
                 if (quoteFeed != null)
+                {
+                    if (diagnostic) return quoteFeed.TryReadDiagnostic(out bid, out ask, out issue);
                     return previewOnly
                         ? quoteFeed.TryReadPreview(out bid, out ask, out issue)
                         : quoteFeed.TryRead(out bid, out ask, out issue);
+                }
             }
             catch (Exception) { /* unavailable quote, not an invalid risk input */ }
             bid = ask = double.NaN;
@@ -2775,7 +2835,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.12", font, text,
+                DrawCell(g, "MM v0.4.13", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
