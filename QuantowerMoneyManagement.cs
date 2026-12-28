@@ -1,4 +1,4 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.6).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.7).
 // No order submission, modification or cancellation.
 // Estimates for ONE new Market or Pending (Limit or Stop) entry only. No account/day authorization.
 // Account equity, daily risk, existing positions/orders, and P95 execution
@@ -117,7 +117,7 @@ namespace QuantowerMoneyManagement
             double.IsFinite(bid) && bid > 0 && double.IsFinite(ask) && ask >= bid;
 
         // Never reclassify a captured type on a quote update. Equality/marketable
-        // boundaries and a changed SL direction suppress the estimate instead.
+        // boundaries and a changed SL direction suppress readiness, not planning estimates.
         internal static string Validate(PendingEntryKind kind, double entry, double stop, double bid, double ask)
         {
             if (!ValidInputs(entry, stop, bid, ask)) return "Invalid Pending prices";
@@ -143,6 +143,195 @@ namespace QuantowerMoneyManagement
                 default:
                     return "Move Entry or SL";
             }
+        }
+    }
+
+    // A single Level1 event supplies both prices and its timestamp. Receipt
+    // age is measured on a monotonic clock; it is not exchange/data latency.
+    internal readonly struct QuoteSnapshot
+    {
+        internal readonly double Bid, Ask;
+        internal readonly DateTime SourceTime;
+        internal readonly long ReceivedAt;
+
+        internal QuoteSnapshot(double bid, double ask, DateTime sourceTime, long receivedAt)
+        {
+            Bid = bid;
+            Ask = ask;
+            SourceTime = sourceTime;
+            ReceivedAt = receivedAt;
+        }
+
+        // Preserve the five-second prototype guard. An unzoned/missing source
+        // time is NOT verified; a recently received valid pair may still be
+        // shown as an explicitly unchecked preview, never as ready to trade.
+        internal const long AgeLimitMs = 5000;
+
+        internal bool CanEstimate(long now, DateTime utcNow, out string issue)
+        {
+            long receiptAge = now - ReceivedAt;
+            if (receiptAge < 0 || receiptAge > AgeLimitMs)
+            {
+                issue = "Waiting for fresh quotes";
+                return false;
+            }
+            if (!double.IsFinite(Bid) || !double.IsFinite(Ask) || Bid <= 0 || Ask < Bid)
+            {
+                issue = "Invalid Bid / Ask";
+                return false;
+            }
+            if (SourceTime.Kind == DateTimeKind.Unspecified || SourceTime == DateTime.MinValue)
+            {
+                issue = "Quote time unverified";
+                return true; // numeric preview ONLY
+            }
+            TimeSpan age = utcNow - SourceTime.ToUniversalTime();
+            if (age < TimeSpan.Zero || age.TotalMilliseconds > AgeLimitMs)
+            {
+                issue = "Waiting for fresh quotes";
+                return false;
+            }
+            issue = "";
+            return true;
+        }
+
+        internal bool OlderThan(QuoteSnapshot previous)
+        {
+            if (ReceivedAt < previous.ReceivedAt) return true;
+            return SourceTime.Kind != DateTimeKind.Unspecified &&
+                previous.SourceTime.Kind != DateTimeKind.Unspecified &&
+                SourceTime != DateTime.MinValue && previous.SourceTime != DateTime.MinValue &&
+                SourceTime.ToUniversalTime() < previous.SourceTime.ToUniversalTime();
+        }
+    }
+
+    // One bounded, synchronized slot per subscribed Symbol. The quote
+    // callback does not take the UI lock, call chart APIs, or allocate a queue.
+    internal sealed class QuoteFeed : IDisposable
+    {
+        private readonly Symbol symbol;
+        private readonly object gate = new object();
+        private QuoteSnapshot latest;
+        private bool hasQuote, closed;
+
+        internal QuoteFeed(Symbol symbol)
+        {
+            this.symbol = symbol;
+            symbol.NewQuote += OnQuote;
+        }
+
+        private void OnQuote(Symbol sender, Quote quote)
+        {
+            if (!ReferenceEquals(sender, symbol) || quote == null) return;
+            long receivedAt = Environment.TickCount64;
+            var next = new QuoteSnapshot(quote.Bid, quote.Ask, quote.Time, receivedAt);
+            lock (gate)
+            {
+                if (closed) return;
+                if (hasQuote && next.OlderThan(latest)) return;
+                latest = next;
+                hasQuote = true;
+            }
+        }
+
+        internal bool TryRead(out double bid, out double ask, out string issue)
+        {
+            bid = ask = double.NaN;
+            if (symbol.Connection == null || symbol.Connection.State != ConnectionState.Connected)
+            {
+                // Require a new observed quote after an observed disconnect.
+                lock (gate) { hasQuote = false; }
+                issue = "Waiting for connected quotes";
+                return false;
+            }
+            QuoteSnapshot snapshot;
+            lock (gate)
+            {
+                if (closed || !hasQuote)
+                {
+                    issue = "Waiting for first quote";
+                    return false;
+                }
+                snapshot = latest;
+            }
+            if (!snapshot.CanEstimate(Environment.TickCount64, DateTime.UtcNow, out issue))
+                return false;
+            bid = snapshot.Bid;
+            ask = snapshot.Ask;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                if (closed) return;
+                closed = true;
+                hasQuote = false;
+            }
+            // Never unsubscribe while holding the callback's lock.
+            symbol.NewQuote -= OnQuote;
+        }
+    }
+
+    // Presentation only. Retain the last numeric estimate for the SAME setup
+    // during temporary quote loss, never for a spread/geometry/input failure.
+    // Once a complete estimate returns, a short uninterrupted recovery window
+    // avoids switching back and forth. This is not an execution-ready cache.
+    internal sealed class MarketEstimateDisplay
+    {
+        private const long RecoveryHoldMs = 300;
+        private bool hasEstimate, holding, recovering;
+        private long recoverySince;
+        private int? lastQuantity;
+        private string lastRatio, lastRewardStatus;
+
+        internal void Reset()
+        {
+            hasEstimate = holding = recovering = false;
+            recoverySince = 0;
+            lastQuantity = null;
+            lastRatio = lastRewardStatus = "";
+        }
+
+        internal bool Update(bool quoteUnavailable, bool usableEstimate, long now,
+            ref int? quantity, ref string ratio, ref string rewardStatus)
+        {
+            if (quoteUnavailable)
+            {
+                holding = hasEstimate;
+                recovering = false;
+            }
+            else if (!usableEstimate)
+            {
+                Reset();
+                return false;
+            }
+            else if (holding)
+            {
+                if (!recovering)
+                {
+                    recovering = true;
+                    recoverySince = now;
+                }
+                if (now - recoverySince >= RecoveryHoldMs) holding = false;
+            }
+            if (holding)
+            {
+                quantity = lastQuantity;
+                ratio = lastRatio;
+                rewardStatus = lastRewardStatus;
+                return true;
+            }
+            if (usableEstimate)
+            {
+                hasEstimate = true;
+                lastQuantity = quantity;
+                lastRatio = ratio;
+                lastRewardStatus = rewardStatus;
+                recovering = false;
+            }
+            return false;
         }
     }
 
@@ -632,8 +821,13 @@ namespace QuantowerMoneyManagement
         [InputParameter("Reward line color", 7)]
         public Color RewardColor = Color.FromArgb(120, 185, 164);
 
-        // Conservative prototype-only freshness guard, not a measured SLA.
-        private static readonly TimeSpan QuoteAgeLimit = TimeSpan.FromSeconds(5);
+        private Symbol quoteSymbol;
+        private QuoteFeed quoteFeed;
+        private readonly MarketEstimateDisplay marketDisplay = new MarketEstimateDisplay();
+        // Equality uses Double.Equals for the absent-line NaN sentinels.
+        private (Symbol symbol, bool pending, bool percent, decimal? budget, double stop,
+            double entry, bool reward, double target, string fee, string slip) displayKey;
+        private bool displayKeySet;
         private readonly object ui = new object();
         private IChart chart;
         private bool active;
@@ -679,8 +873,8 @@ namespace QuantowerMoneyManagement
 
         // The size/ratio cache is keyed by every numeric input to those pure
         // calculations. Tick metadata and risk inputs must remain valid.
-        // Market estimates require a fresh quote; Pending estimates use the
-        // fixed lines independently of market readiness.
+        // Market estimates use an observed quote; unverified source time is
+        // marked unchecked. Pending uses fixed lines independently of readiness.
         private bool calcReady;
         private (decimal? budget, decimal entry, decimal stop, decimal? target,
             decimal tick, decimal value, decimal fee, decimal slip) calcKey;
@@ -706,6 +900,7 @@ namespace QuantowerMoneyManagement
                 active = true;
                 ResetSession();
                 ConnectChart(CurrentChart);
+                ConnectQuotes(Symbol);
             }
         }
 
@@ -719,6 +914,7 @@ namespace QuantowerMoneyManagement
             lock (ui)
             {
                 active = false;
+                ConnectQuotes(null);
                 ConnectChart(null);
                 ResetSession();
                 render?.Dispose();
@@ -735,6 +931,8 @@ namespace QuantowerMoneyManagement
             pendingAwaitingQuote = false;
             pendingSymbol = null;
             quoteDisplay.Reset();
+            marketDisplay.Reset();
+            displayKeySet = false;
             riskBudget = null;
             panelPositionSet = false;
             panelCollapsed = false;
@@ -832,6 +1030,25 @@ namespace QuantowerMoneyManagement
                 chart.MouseLeave += MouseLeave;
             }
             ResetSession();
+        }
+
+        // Called only under ui; the event callback owns a different, tiny lock.
+        private void ConnectQuotes(Symbol next)
+        {
+            if (ReferenceEquals(quoteSymbol, next)) return;
+            QuoteFeed old = quoteFeed;
+            quoteFeed = null;
+            quoteSymbol = next;
+            marketDisplay.Reset();
+            displayKeySet = false;
+            quoteDisplay.Reset();
+            try { old?.Dispose(); }
+            catch (Exception) { /* closed slot cannot publish further values */ }
+            if (next != null)
+            {
+                try { quoteFeed = new QuoteFeed(next); }
+                catch (Exception) { /* fail closed; no fabricated quote */ }
+            }
         }
 
         private void MouseDown(object sender, ChartMouseNativeEventArgs e)
@@ -1127,10 +1344,10 @@ namespace QuantowerMoneyManagement
             return true;
         }
 
-        // A manual Pending/Entry/SL change starts a new classification.
-        // If a fresh quote is temporarily unavailable, finish that same edit
-        // once on the next verified quote, without ever flipping a captured
-        // type in response to passive market movements.
+        // A manual Pending/Entry/SL change starts a new preview classification.
+        // If a quote is temporarily unavailable, finish that same edit once
+        // on the next usable snapshot. Never flip a captured type passively.
+        // An unverified source time always keeps the preview unchecked.
         private void CapturePendingKind()
         {
             pendingKind = PendingEntryKind.None;
@@ -1143,7 +1360,7 @@ namespace QuantowerMoneyManagement
                 Symbol s = Symbol;
                 if (s == null) return;
                 pendingSymbol = s;
-                if (TryReadFreshQuote(s, out double bid, out double ask, out _))
+                if (TryReadQuote(s, out double bid, out double ask, out _))
                     pendingKind = PendingEntryRules.Classify(entryPrice, stopPrice, bid, ask);
                 else
                     pendingAwaitingQuote = true;
@@ -1162,45 +1379,23 @@ namespace QuantowerMoneyManagement
             pendingKind = PendingEntryRules.Classify(entryPrice, stopPrice, bid, ask);
         }
 
-        private static bool TryReadFreshQuote(Symbol s, out double bid, out double ask, out string status)
+        private bool TryReadQuote(Symbol s, out double bid, out double ask, out string issue)
         {
+            ConnectQuotes(s);
+            try
+            {
+                if (quoteFeed != null) return quoteFeed.TryRead(out bid, out ask, out issue);
+            }
+            catch (Exception) { /* unavailable quote, not an invalid risk input */ }
             bid = ask = double.NaN;
-            if (s == null || s.Connection == null || s.Connection.State != ConnectionState.Connected)
-            {
-                status = "Waiting for connected quotes";
-                return false;
-            }
-            DateTime time = s.QuoteDateTime;
-            bid = s.Bid;
-            ask = s.Ask;
-            if (time != s.QuoteDateTime)
-            {
-                status = "Waiting for stable quote";
-                return false;
-            }
-            if (time.Kind == DateTimeKind.Unspecified || time == DateTime.MinValue)
-            {
-                status = "Quote timestamp unverified";
-                return false;
-            }
-            TimeSpan age = DateTime.UtcNow - time.ToUniversalTime();
-            if (age < TimeSpan.Zero || age > QuoteAgeLimit)
-            {
-                status = "Waiting for fresh quotes";
-                return false;
-            }
-            if (!double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid)
-            {
-                status = "Invalid Bid / Ask";
-                return false;
-            }
-            status = "";
-            return true;
+            issue = "Quote feed unavailable";
+            return false;
         }
 
         private string Preview(out int? quantity, out string ratioText, out string rewardStatus,
-            out string marketIssue)
+            out string marketIssue, out bool marketQuoteUnavailable)
         {
+            marketQuoteUnavailable = false;
             quantity = null;
             ratioText = rewardEnabled ? "—" : "Off";
             rewardStatus = "";
@@ -1230,21 +1425,25 @@ namespace QuantowerMoneyManagement
                     // a verified numeric estimate remains useful for planning.
                     direction = stopPrice < entryPrice ? "LONG" : "SHORT";
                     entry = (decimal)entryPrice;
-                    if (TryReadFreshQuote(s, out double bid, out double ask, out string quoteStatus))
+                    if (TryReadQuote(s, out double bid, out double ask, out string quoteStatus))
                     {
                         CompletePendingQuote(s, bid, ask);
-                        quoteIssue = PendingEntryRules.Validate(pendingKind, entryPrice, stopPrice, bid, ask);
+                        string geometryIssue = PendingEntryRules.Validate(pendingKind, entryPrice, stopPrice, bid, ask);
+                        quoteIssue = geometryIssue.Length != 0 ? geometryIssue : quoteStatus;
                     }
                     else quoteIssue = quoteStatus;
                 }
                 else
                 {
-                    // Keeping Market's original strict quote requirement.
-                    if (!TryReadFreshQuote(s, out double bid, out double ask, out string quoteStatus))
+                    // One quote snapshot supplies both sides. A timestamp that
+                    // cannot be verified may support only an unchecked estimate.
+                    if (!TryReadQuote(s, out double bid, out double ask, out string quoteStatus))
                     {
                         marketIssue = quoteStatus;
+                        marketQuoteUnavailable = true;
                         return quoteStatus;
                     }
+                    quoteIssue = quoteStatus;
                     if (stopPrice < bid)
                     {
                         direction = "LONG";
@@ -1302,9 +1501,18 @@ namespace QuantowerMoneyManagement
                     else ratioText = "1 : " + (cachedRatio.Value < 0.01m
                         ? "<0.01" : cachedRatio.Value.ToString("0.00", CultureInfo.InvariantCulture));
                 }
-                if (!riskBudget.HasValue || riskBudget.Value <= 0) return "Set risk";
-                if (percentMode) return "Account equity not verified";
-                if (!cachedSizeValid) return "Risk inputs invalid";
+                // Preserve actionable risk/account messages. If only a Market
+                // ratio is visible with an unverified source time, mark it too.
+                string riskStatus = !riskBudget.HasValue || riskBudget.Value <= 0 ? "Set risk" :
+                    percentMode ? "Account equity not verified" :
+                    !cachedSizeValid ? "Risk inputs invalid" : null;
+                if (riskStatus != null)
+                {
+                    if (!pendingMode && quoteIssue.Length != 0 &&
+                        rewardEnabled && cachedRatio.HasValue && rewardStatus.Length == 0)
+                        rewardStatus = quoteIssue;
+                    return riskStatus;
+                }
                 quantity = cachedQty;
                 // Always distinguish estimate from order readiness. A quote
                 // failure must not look ready just because a size is visible.
@@ -1317,6 +1525,7 @@ namespace QuantowerMoneyManagement
                 ratioText = rewardEnabled ? "—" : "Off";
                 rewardStatus = "";
                 marketIssue = null;
+                marketQuoteUnavailable = false;
                 return "Data unavailable";
             }
         }
@@ -1512,6 +1721,7 @@ namespace QuantowerMoneyManagement
                 if (!active) return;
                 IChart current = CurrentChart;
                 if (!ReferenceEquals(current, chart)) ConnectChart(current);
+                ConnectQuotes(Symbol);
                 IChartWindow window = chart?.MainWindow;
                 if (window == null || args.WindowIndex != window.WindowNumber ||
                     window.CoordinatesConverter == null) return;
@@ -1582,7 +1792,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.6", font, text,
+                DrawCell(g, "MM v0.4.7", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -1599,9 +1809,26 @@ namespace QuantowerMoneyManagement
                     rewardEnabled ? selected : background, border, layout);
 
                 // Display-only calculations are unnecessary when the body is hidden.
+                var key = (symbol: Symbol, pendingMode, percentMode, riskBudget, stopPrice,
+                    entryPrice, rewardEnabled, rewardPrice, Commission, SlippageTicks);
+                if (!displayKeySet || !displayKey.Equals(key) ||
+                    !ReferenceEquals(displayKey.symbol, key.symbol))
+                {
+                    marketDisplay.Reset();
+                    quoteDisplay.Reset();
+                    displayKey = key;
+                    displayKeySet = true;
+                }
                 string status = Preview(out int? quantity, out string rr, out string rewardStatus,
-                    out string marketIssue);
-                status = quoteDisplay.Update(status, marketIssue, pendingMode, Environment.TickCount64);
+                    out string marketIssue, out bool marketQuoteUnavailable);
+                long now = Environment.TickCount64;
+                status = quoteDisplay.Update(status, marketIssue, pendingMode, now);
+                // No cached estimate crosses a symbol, mode, SL, Entry, TP,
+                // risk or cost edit. A crossed/inside-spread SL clears it.
+                bool usableEstimate = quantity.HasValue || (rewardEnabled && rr != "—" && rr != "Off");
+                if (!pendingMode && marketDisplay.Update(marketQuoteUnavailable, usableEstimate,
+                    now, ref quantity, ref rr, ref rewardStatus))
+                    status = "Last estimate | Market not ready";
                 string risk = riskBudget.HasValue
                     ? riskBudget.Value.ToString("0.##", CultureInfo.InvariantCulture) + (percentMode ? " %" : " $")
                     : (percentMode ? "Set %" : "Set USD");
