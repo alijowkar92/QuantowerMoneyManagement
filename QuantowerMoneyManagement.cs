@@ -1,4 +1,4 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.1).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.2).
 // No order submission, modification or cancellation.
 // Estimates for ONE new Market or Limit entry only. No account/day authorization.
 // Account equity, daily risk, existing positions/orders, and P95 execution
@@ -772,13 +772,24 @@ namespace QuantowerMoneyManagement
                 }
                 else if (button.Contains(point))
                 {
-                    if (!double.IsFinite(stopPrice) || handle.IsEmpty)
+                    // Visibility is not state: an off-screen SL is still active.
+                    if (double.IsFinite(stopPrice))
+                    {
+                        stopPrice = double.NaN;
+                        handle = Rectangle.Empty;
+                        if (drag == DragTarget.Stop)
+                        {
+                            drag = DragTarget.None;
+                            e.NeedMouseCapture = false;
+                        }
+                    }
+                    else
                     {
                         stopPrice = CenterPrice(e.Window);
-                        calcReady = false;
-                        e.NeedRedraw = true;
                     }
+                    calcReady = false;
                     e.Handled = true;
+                    e.NeedRedraw = true;
                 }
                 else if (panelHeader.Contains(point))
                 {
@@ -1091,7 +1102,17 @@ namespace QuantowerMoneyManagement
 
             effectiveSelectedColor = Blend(effectivePanelColor, effectiveTextColor, 0.12);
             if (Contrast(effectiveTextColor, effectiveSelectedColor) < 4.5)
-                effectiveSelectedColor = effectivePanelColor;
+            {
+                // With color-only selection, the fallback must not make
+                // active and inactive backgrounds identical. Keep normal
+                // palettes unchanged and use the higher-contrast text only
+                // when a custom palette cannot support the normal fill.
+                bool lightText = Contrast(Color.White, effectivePanelColor) >= Contrast(Color.Black, effectivePanelColor);
+                effectiveTextColor = lightText ? Color.White : Color.Black;
+                effectiveSelectedColor = Blend(effectivePanelColor, effectiveTextColor, 0.12);
+                if (Contrast(effectiveTextColor, effectiveSelectedColor) < 4.5)
+                    effectiveSelectedColor = Blend(effectivePanelColor, lightText ? Color.Black : Color.White, 0.12);
+            }
 
             effectiveBorderColor = Blend(effectivePanelColor, effectiveTextColor, 0.65);
             if (Contrast(effectiveBorderColor, effectivePanelColor) < 3.0 ||
@@ -1292,19 +1313,19 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.1", font, text,
+                DrawCell(g, "MM v0.4.2", font, text,
                     new Rectangle(x + U(24), y + U(3), button.Left - x - U(28), U(30)), layout.Near);
                 DrawButton(g, button, "SL", font, text, double.IsFinite(stopPrice) ? selected : background, border, layout);
-                DrawButton(g, rewardButton, rewardEnabled ? "[RR]" : "RR", font, text,
+                DrawButton(g, rewardButton, "RR", font, text,
                     rewardEnabled ? selected : background, border, layout);
 
                 int labelWidth = valueX - x - U(10);
                 DrawCell(g, "Order type", font, text, new Rectangle(x + U(7), y + U(38), labelWidth, U(26)), layout.Near);
-                DrawButton(g, marketButton, limitMode ? "Market" : "[Market]", small, text, limitMode ? background : selected, border, layout);
-                DrawButton(g, limitButton, limitMode ? "[Limit]" : "Limit", small, text, limitMode ? selected : background, border, layout);
+                DrawButton(g, marketButton, "Market", small, text, limitMode ? background : selected, border, layout);
+                DrawButton(g, limitButton, "Limit", small, text, limitMode ? selected : background, border, layout);
                 DrawCell(g, "Risk mode", font, text, new Rectangle(x + U(7), y + U(69), labelWidth, U(26)), layout.Near);
-                DrawButton(g, usdButton, percentMode ? "$" : "[$]", font, text, percentMode ? background : selected, border, layout);
-                DrawButton(g, percentButton, percentMode ? "[%]" : "%", font, text, percentMode ? selected : background, border, layout);
+                DrawButton(g, usdButton, "$", font, text, percentMode ? background : selected, border, layout);
+                DrawButton(g, percentButton, "%", font, text, percentMode ? selected : background, border, layout);
                 DrawCell(g, "Risk", font, text, new Rectangle(x + U(7), y + U(100), labelWidth, U(28)), layout.Near);
                 DrawButton(g, riskButton, risk, font, text, selected, border, layout);
                 DrawValueRow(g, "Entry", entryText, x, y + U(132), valueX, valueW, res);
