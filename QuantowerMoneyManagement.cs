@@ -1,5 +1,9 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.11).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.12).
 // Three TEST-only click plans: Execute, BE, Close 50%.
+// Market preview uses the latest observed valid Bid/Ask pair even if its
+// freshness is unchecked. Such estimates never authorize TEST execution.
+// Recalculate from current lines without waiting for another quote; no
+// forced redraw from a market-data thread or delayed numeric recovery.
 // No order submission, modification or cancellation; no simulated fills.
 // Estimates for ONE new Market or Pending (Limit or Stop) entry only. No order authorization.
 // Account/SL diagnostics are read-only. No Balance-to-Equity conversion;
@@ -755,6 +759,17 @@ namespace QuantowerMoneyManagement
             return true;
         }
 
+        // Preview only: an aged pair is still useful for recalculating the
+        // CURRENT SL/TP geometry. Retain the strict freshness issue, never
+        // pretend that the last prices represent a current executable quote.
+        internal bool CanPreview(long now, DateTime utcNow, out string issue)
+        {
+            if (CanEstimate(now, utcNow, out issue)) return true;
+            return issue == "Waiting for fresh quotes" &&
+                now >= ReceivedAt &&
+                double.IsFinite(Bid) && double.IsFinite(Ask) && Bid > 0 && Ask >= Bid;
+        }
+
         internal bool OlderThan(QuoteSnapshot previous)
         {
             if (ReceivedAt < previous.ReceivedAt) return true;
@@ -794,7 +809,15 @@ namespace QuantowerMoneyManagement
             }
         }
 
-        internal bool TryRead(out double bid, out double ask, out string issue)
+        // Only this strict reader is used for Pending classification and
+        // TEST actions. The separate preview reader cannot authorize them.
+        internal bool TryRead(out double bid, out double ask, out string issue) =>
+            TryReadCore(false, out bid, out ask, out issue);
+
+        internal bool TryReadPreview(out double bid, out double ask, out string issue) =>
+            TryReadCore(true, out bid, out ask, out issue);
+
+        private bool TryReadCore(bool previewOnly, out double bid, out double ask, out string issue)
         {
             bid = ask = double.NaN;
             if (symbol.Connection == null || symbol.Connection.State != ConnectionState.Connected)
@@ -814,8 +837,12 @@ namespace QuantowerMoneyManagement
                 }
                 snapshot = latest;
             }
-            if (!snapshot.CanEstimate(Environment.TickCount64, DateTime.UtcNow, out issue))
-                return false;
+            long now = Environment.TickCount64;
+            DateTime utcNow = DateTime.UtcNow;
+            bool usable = previewOnly
+                ? snapshot.CanPreview(now, utcNow, out issue)
+                : snapshot.CanEstimate(now, utcNow, out issue);
+            if (!usable) return false;
             bid = snapshot.Bid;
             ask = snapshot.Ask;
             return true;
@@ -831,67 +858,6 @@ namespace QuantowerMoneyManagement
             }
             // Never unsubscribe while holding the callback's lock.
             symbol.NewQuote -= OnQuote;
-        }
-    }
-
-    // Presentation only. Retain the last numeric estimate for the SAME setup
-    // during temporary quote loss, never for a spread/geometry/input failure.
-    // Once a complete estimate returns, a short uninterrupted recovery window
-    // avoids switching back and forth. This is not an execution-ready cache.
-    internal sealed class MarketEstimateDisplay
-    {
-        private const long RecoveryHoldMs = 300;
-        private bool hasEstimate, holding, recovering;
-        private long recoverySince;
-        private int? lastQuantity;
-        private string lastRatio, lastRewardStatus;
-
-        internal void Reset()
-        {
-            hasEstimate = holding = recovering = false;
-            recoverySince = 0;
-            lastQuantity = null;
-            lastRatio = lastRewardStatus = "";
-        }
-
-        internal bool Update(bool quoteUnavailable, bool usableEstimate, long now,
-            ref int? quantity, ref string ratio, ref string rewardStatus)
-        {
-            if (quoteUnavailable)
-            {
-                holding = hasEstimate;
-                recovering = false;
-            }
-            else if (!usableEstimate)
-            {
-                Reset();
-                return false;
-            }
-            else if (holding)
-            {
-                if (!recovering)
-                {
-                    recovering = true;
-                    recoverySince = now;
-                }
-                if (now - recoverySince >= RecoveryHoldMs) holding = false;
-            }
-            if (holding)
-            {
-                quantity = lastQuantity;
-                ratio = lastRatio;
-                rewardStatus = lastRewardStatus;
-                return true;
-            }
-            if (usableEstimate)
-            {
-                hasEstimate = true;
-                lastQuantity = quantity;
-                lastRatio = ratio;
-                lastRewardStatus = rewardStatus;
-                recovering = false;
-            }
-            return false;
         }
     }
 
@@ -1535,8 +1501,8 @@ namespace QuantowerMoneyManagement
             return double.IsFinite(actual) && Math.Abs(actual - (double)tick) <= 0.0000001;
         }
 
-        // Raw preview hints are collected BEFORE any quote-status smoothing or
-        // held market display. Account and stop details are captured at most once
+        // Raw preview hints are collected BEFORE any quote-status smoothing.
+        // Account and stop details are captured at most once
         // per existing coverage interval, not once per tick.
         private void UpdateTestButtons(bool rawEntryReady, bool? proposedLong, long now)
         {
@@ -1593,7 +1559,7 @@ namespace QuantowerMoneyManagement
         }
 
         // Re-evaluate the exact trade inputs rather than using cachedQty,
-        // UI text or marketDisplay. Percent stays blocked until real Equity
+        // UI text or unchecked preview. Percent stays blocked until real Equity
         // is independently verified. The current build never submits a plan.
         private string FreshEntryTest(TestSetup setup, StopCoverageProbe.Result scope, bool? expectedLong)
         {
@@ -1736,8 +1702,8 @@ namespace QuantowerMoneyManagement
 
         private Symbol quoteSymbol;
         private QuoteFeed quoteFeed;
-        private readonly MarketEstimateDisplay marketDisplay = new MarketEstimateDisplay();
-        // Equality uses Double.Equals for the absent-line NaN sentinels.
+        // Reset status smoothing on setup edits. Equality uses Double.Equals
+        // for the absent-line NaN sentinels.
         private (Symbol symbol, bool pending, bool percent, decimal? budget, double stop,
             double entry, bool reward, double target, string microFee, string miniFee, string slip) displayKey;
         private bool displayKeySet;
@@ -1844,7 +1810,6 @@ namespace QuantowerMoneyManagement
             pendingAwaitingQuote = false;
             pendingSymbol = null;
             quoteDisplay.Reset();
-            marketDisplay.Reset();
             displayKeySet = false;
             riskBudget = null;
             probedAccount = null;
@@ -1958,7 +1923,6 @@ namespace QuantowerMoneyManagement
             QuoteFeed old = quoteFeed;
             quoteFeed = null;
             quoteSymbol = next;
-            marketDisplay.Reset();
             displayKeySet = false;
             quoteDisplay.Reset();
             try { old?.Dispose(); }
@@ -2254,9 +2218,13 @@ namespace QuantowerMoneyManagement
             lock (ui)
             {
                 if (drag == DragTarget.None || !ReferenceEquals(e.Chart, chart)) return;
+                bool priceDrag = drag != DragTarget.Panel;
                 drag = DragTarget.None;
                 e.Handled = true;
                 e.NeedMouseCapture = false;
+                // One redraw on a completed price-line edit so that the
+                // quantity/readiness is not dependent on the next trade tick.
+                if (priceDrag) e.NeedRedraw = true;
             }
         }
 
@@ -2372,12 +2340,21 @@ namespace QuantowerMoneyManagement
             pendingKind = PendingEntryRules.Classify(entryPrice, stopPrice, bid, ask);
         }
 
-        private bool TryReadQuote(Symbol s, out double bid, out double ask, out string issue)
+        private bool TryReadQuote(Symbol s, out double bid, out double ask, out string issue) =>
+            ReadQuote(s, false, out bid, out ask, out issue);
+
+        private bool TryReadMarketPreview(Symbol s, out double bid, out double ask, out string issue) =>
+            ReadQuote(s, true, out bid, out ask, out issue);
+
+        private bool ReadQuote(Symbol s, bool previewOnly, out double bid, out double ask, out string issue)
         {
             ConnectQuotes(s);
             try
             {
-                if (quoteFeed != null) return quoteFeed.TryRead(out bid, out ask, out issue);
+                if (quoteFeed != null)
+                    return previewOnly
+                        ? quoteFeed.TryReadPreview(out bid, out ask, out issue)
+                        : quoteFeed.TryRead(out bid, out ask, out issue);
             }
             catch (Exception) { /* unavailable quote, not an invalid risk input */ }
             bid = ask = double.NaN;
@@ -2386,10 +2363,9 @@ namespace QuantowerMoneyManagement
         }
 
         private string Preview(out int? quantity, out string ratioText, out string rewardStatus,
-            out string marketIssue, out bool marketQuoteUnavailable, out bool? proposedLong)
+            out string marketIssue, out bool? proposedLong)
         {
             proposedLong = null;
-            marketQuoteUnavailable = false;
             quantity = null;
             ratioText = rewardEnabled ? "—" : "Off";
             rewardStatus = "";
@@ -2429,12 +2405,12 @@ namespace QuantowerMoneyManagement
                 }
                 else
                 {
-                    // One quote snapshot supplies both sides. A timestamp that
-                    // cannot be verified may support only an unchecked estimate.
-                    if (!TryReadQuote(s, out double bid, out double ask, out string quoteStatus))
+                    // The latest observed, structurally valid quote pair is
+                    // enough for a numeric preview. Its freshness issue is
+                    // preserved and blocks Execute. No quote => no estimate.
+                    if (!TryReadMarketPreview(s, out double bid, out double ask, out string quoteStatus))
                     {
                         marketIssue = quoteStatus;
-                        marketQuoteUnavailable = true;
                         return quoteStatus;
                     }
                     quoteIssue = quoteStatus;
@@ -2450,7 +2426,10 @@ namespace QuantowerMoneyManagement
                     }
                     else
                     {
-                        marketIssue = "SL is inside or at the spread";
+                        // Never assert current market geometry from an aged
+                        // or timestamp-unverified pair.
+                        marketIssue = quoteIssue.Length != 0
+                            ? quoteIssue : "SL is inside or at the spread";
                         return marketIssue;
                     }
                 }
@@ -2507,7 +2486,7 @@ namespace QuantowerMoneyManagement
                 {
                     if (!pendingMode && quoteIssue.Length != 0 &&
                         rewardEnabled && cachedRatio.HasValue && rewardStatus.Length == 0)
-                        rewardStatus = quoteIssue;
+                        rewardStatus = "Last quote | Estimate only";
                     return riskStatus;
                 }
                 quantity = cachedQty;
@@ -2522,7 +2501,6 @@ namespace QuantowerMoneyManagement
                 ratioText = rewardEnabled ? "—" : "Off";
                 rewardStatus = "";
                 marketIssue = null;
-                marketQuoteUnavailable = false;
                 return "Data unavailable";
             }
         }
@@ -2797,7 +2775,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.11", font, text,
+                DrawCell(g, "MM v0.4.12", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -2819,23 +2797,23 @@ namespace QuantowerMoneyManagement
                 if (!displayKeySet || !displayKey.Equals(key) ||
                     !ReferenceEquals(displayKey.symbol, key.symbol))
                 {
-                    marketDisplay.Reset();
                     quoteDisplay.Reset();
                     displayKey = key;
                     displayKeySet = true;
                 }
                 string status = Preview(out int? quantity, out string rr, out string rewardStatus,
-                    out string marketIssue, out bool marketQuoteUnavailable, out bool? proposedLong);
+                    out string marketIssue, out bool? proposedLong);
                 long now = Environment.TickCount64;
                 bool rawEntryReady = quantity.GetValueOrDefault() > 0 && proposedLong.HasValue &&
                     string.IsNullOrEmpty(marketIssue) && string.IsNullOrEmpty(rewardStatus);
                 status = quoteDisplay.Update(status, marketIssue, pendingMode, now);
-                // No cached estimate crosses a symbol, mode, SL, Entry, TP,
-                // risk or cost edit. A crossed/inside-spread SL clears it.
+                // Always identify an unchecked Market quote when showing a
+                // numeric estimate. Keep that label through the existing
+                // status-only recovery hold, not a hold on the actual quantity.
                 bool usableEstimate = quantity.HasValue || (rewardEnabled && rr != "—" && rr != "Off");
-                if (!pendingMode && marketDisplay.Update(marketQuoteUnavailable, usableEstimate,
-                    now, ref quantity, ref rr, ref rewardStatus))
-                    status = "Last estimate | Market not ready";
+                if (!pendingMode && usableEstimate && marketIssue != null &&
+                    (marketIssue.Length != 0 || status == "Market not ready"))
+                    status = "Last quote | Estimate only";
                 // Reuse the existing spare status row in % mode only. Keep
                 // the main line for SL/quote/TP/input errors, and never
                 // increase panel size or show moving account-balance numbers.
