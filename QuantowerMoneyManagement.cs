@@ -1,8 +1,9 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.17).
-// Three TEST-only click plans: Execute, BE, Close 50%.
+// Quantower Money Management — controlled Trading Simulator entry trial (build 0.4.18).
+// Live is not authorized. Only Execute on a verified Simulator may submit one Market
+// request with a native absolute SL. BE/Close 50% are disabled in this trial.
 // TEST left-click ownership is separate from eligibility. Even a rejected or
 // cancelled gesture consumes its observed release; native capture/dispatch
-// behavior still requires validation in Quantower. No order APIs are called.
+// behavior still requires validation in Quantower. Outside the Simulator, clicks remain TEST-only.
 // BE/Close 50% TEST management may resolve a missing direct SL through one
 // explicitly matching Order.PositionId in the same account/connection/contract.
 // Missing/conflicting identifiers or ambiguous orders never establish coverage.
@@ -13,14 +14,14 @@
 // The diagnostic never establishes protection or enables an action.
 // TEMPORARY TEST-only clock tolerance: allow a source timestamp with known kind
 // up to 1000 ms ahead of local UTC to exercise the local TEST checks.
-// The strict guard remains unchanged; do not use the test reader for
-// real execution. The root cause and actual Rithmic timing are unverified.
+// The same tolerance is explicitly authorized for the isolated Simulator trial only.
+// The strict guard remains unchanged. Never use either TEST reader for Live.
 // Market previews may use an aged pair, but stale/unverified quotes never
 // authorize a TEST plan. A tolerated future source time is labelled.
 // Recalculate from current lines without waiting for another quote; no
 // forced redraw from a market-data thread or delayed numeric recovery.
-// No order submission, modification or cancellation; no simulated fills.
-// Estimates for ONE new Market or Pending (Limit or Stop) entry only. No order authorization.
+// No live submission, no order modification/cancellation, no synthetic fills.
+// Simulator-only submission is restricted to a flat verified scope; Pending/TP remain preview-only.
 // Account/SL diagnostics are read-only. No Balance-to-Equity conversion;
 // percent sizing remains disabled. SL coverage uses a throttled SDK-cache
 // snapshot, not broker confirmation. Real Rithmic mapping, account state,
@@ -32,6 +33,7 @@
 // These are editable estimates, not live account-specific fees. Slippage remains a separate input.
 
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
@@ -735,6 +737,298 @@ namespace QuantowerMoneyManagement
 
     // Pure, local TEST rules. Nothing returned here is an order request or
     // broker acknowledgement. A real execution adapter is deliberately absent.
+    // A deliberately narrow, one-shot integration experiment. No mutable
+    // connection names, price/size matching, or inference of protective intent.
+    // The only PlaceOrder call in the entire source is inside this class.
+    internal static class SimulatorEntryTrial
+    {
+        private const int MaxAttemptsPerProcess = 256;
+        private const int MaxFillEvents = 2048;
+        private const int ObserveIterations = 80;
+        private const int ObserveIntervalMs = 125;
+        private static readonly object attemptGate = new object();
+        private static readonly HashSet<(string connection, string account)> attempted = new();
+        private static bool inFlight;
+
+        internal static bool IsCandidate(Account a, Symbol s)
+        {
+            try { return a?.Connection?.Type == ConnectionType.TradingSimulator ||
+                s?.Connection?.Type == ConnectionType.TradingSimulator; }
+            catch (Exception) { return false; }
+        }
+
+        // Symbol and account must resolve to the SAME actual SDK connection.
+        internal static bool ExactSimulator(Account a, Symbol s)
+        {
+            try
+            {
+                if (a == null || s == null || string.IsNullOrEmpty(a.Id) ||
+                    string.IsNullOrEmpty(s.Id) || string.IsNullOrEmpty(a.ConnectionId)) return false;
+                Connection c = a.Connection;
+                return c != null && ReferenceEquals(c, s.Connection) &&
+                    c.Type == ConnectionType.TradingSimulator && c.State == ConnectionState.Connected &&
+                    string.Equals(c.Id, a.ConnectionId, StringComparison.Ordinal) &&
+                    string.Equals(c.Id, s.ConnectionId, StringComparison.Ordinal) &&
+                    a.State == BusinessObjectState.Normal && s.State == BusinessObjectState.Normal;
+            }
+            catch (Exception) { return false; }
+        }
+
+        internal static bool AlreadyAttempted(Account a)
+        {
+            if (a == null) return true;
+            lock (attemptGate)
+                return inFlight || attempted.Count >= MaxAttemptsPerProcess || attempted.Contains((a.ConnectionId, a.Id));
+        }
+
+        // Reserve once per simulator account, even across indicator instances.
+        // Never retry on a timeout, exception, lost response or rejection.
+        private static bool Reserve(Account a, Symbol s)
+        {
+            if (!ExactSimulator(a, s)) return false;
+            lock (attemptGate)
+            {
+                if (inFlight || attempted.Count >= MaxAttemptsPerProcess ||
+                    !attempted.Add((a.ConnectionId, a.Id))) return false;
+                inFlight = true;
+                return true;
+            }
+        }
+
+        internal static string EntryIssue(Account a, Symbol s, bool pending, bool reward,
+            StopCoverageProbe.Result scope)
+        {
+            if (!ExactSimulator(a, s)) return "Simulator scope unchecked";
+            if (s.NettingType != NettingType.OnePosition) return "Need One Position";
+            if (pending) return "Sim trial: Market only";
+            if (reward) return "Sim trial: TP off";
+            if (scope.PositionLong.HasValue) return "Sim trial: need flat";
+            if (TestPlanRules.ScopeIssue(scope).Length != 0) return "State unchecked";
+            if (AlreadyAttempted(a)) return "Sim trial used";
+            return "";
+        }
+
+        private static bool SameScope(Account a, Symbol s, TradingObject item)
+        {
+            return item != null && string.Equals(item.ConnectionId, a.ConnectionId, StringComparison.Ordinal) &&
+                item.Account != null && item.Symbol != null &&
+                string.Equals(item.Account.ConnectionId, a.ConnectionId, StringComparison.Ordinal) &&
+                string.Equals(item.Account.Id, a.Id, StringComparison.Ordinal) &&
+                string.Equals(item.Symbol.ConnectionId, s.ConnectionId, StringComparison.Ordinal) &&
+                string.Equals(item.Symbol.Id, s.Id, StringComparison.Ordinal);
+        }
+
+        private readonly record struct Fill(string Id, string OrderId, string PositionId, Side Side,
+            double Quantity, double Price);
+
+        // Attach BEFORE PlaceOrder; some fills can occur before it returns.
+        // Keep only small immutable records, never call trading APIs from an event.
+        private sealed class FillCollector : IDisposable
+        {
+            private readonly Account account;
+            private readonly Symbol symbol;
+            private readonly object gate = new object();
+            private readonly List<Fill> fills = new();
+            private bool invalid, closed;
+
+            internal FillCollector(Account a, Symbol s)
+            {
+                account = a; symbol = s;
+                Core.Instance.TradeAdded += OnTrade;
+            }
+
+            private void OnTrade(Trade t)
+            {
+                try
+                {
+                    if (!SameScope(account, symbol, t)) return;
+                    var f = new Fill(t.Id, t.OrderId, t.PositionId, t.Side, t.Quantity, t.Price);
+                    lock (gate)
+                    {
+                        if (closed || invalid) return;
+                        if (fills.Count >= MaxFillEvents) { invalid = true; return; }
+                        fills.Add(f);
+                    }
+                }
+                catch (Exception) { lock (gate) invalid = true; }
+            }
+
+            internal bool Snapshot(string orderId, Side side, int requested, out int quantity,
+                out string positionId, out decimal average)
+            {
+                quantity = 0; positionId = null; average = 0m;
+                lock (gate)
+                {
+                    if (invalid || string.IsNullOrEmpty(orderId)) return false;
+                    var unique = new Dictionary<string, Fill>(StringComparer.Ordinal);
+                    decimal notional = 0m;
+                    foreach (Fill f in fills)
+                    {
+                        // Any other fill in this scope during the experiment
+                        // makes exclusively matching the position unsafe.
+                        if (!string.Equals(f.OrderId, orderId, StringComparison.Ordinal) || f.Side != side ||
+                            string.IsNullOrEmpty(f.Id) || string.IsNullOrEmpty(f.PositionId) ||
+                            !StopCoverageProbe.WholePositive(Math.Abs(f.Quantity)) ||
+                            (f.Quantity < 0 && side != Side.Sell) ||
+                            !StopCoverageProbe.SamePrice(f.Price, f.Price)) return false;
+                        if (unique.TryGetValue(f.Id, out Fill previous))
+                        { if (!previous.Equals(f)) return false; continue; }
+                        unique.Add(f.Id, f);
+                        if (positionId == null) positionId = f.PositionId;
+                        else if (!string.Equals(positionId, f.PositionId, StringComparison.Ordinal)) return false;
+                        int q = (int)Math.Abs(f.Quantity);
+                        if (q > requested - quantity) return false;
+                        quantity += q;
+                        notional += (decimal)f.Price * q;
+                    }
+                    if (quantity > 0) average = notional / quantity;
+                    return true;
+                }
+            }
+
+            public void Dispose()
+            {
+                lock (gate) closed = true;
+                Core.Instance.TradeAdded -= OnTrade;
+            }
+        }
+
+        // Bounded cache verification. A split native bracket is accepted ONLY
+        // if each leg is explicitly linked, opened, opposite, at the exact
+        // planned absolute SL, and the sum of unique remaining quantities is
+        // the actual filled quantity. This does not certify reduce-only/OCO.
+        private static string Coverage(Account a, Symbol s, string positionId, Side side,
+            int quantity, double stop, decimal average, out int legs)
+        {
+            legs = 0;
+            if (!ExactSimulator(a, s)) return "Connection changed";
+            var positions = Core.Instance.Positions;
+            var orders = Core.Instance.Orders;
+            if (positions == null || orders == null || positions.Length > 2048 || orders.Length > 2048)
+                return "State unchecked";
+            Position p = null;
+            foreach (Position candidate in positions)
+            {
+                if (candidate == null) return "State unchecked";
+                if (!string.Equals(candidate.ConnectionId, a.ConnectionId, StringComparison.Ordinal)) continue;
+                if (candidate.Account == null || candidate.Symbol == null) return "State unchecked";
+                if (!SameScope(a, s, candidate)) continue;
+                if (p != null) return "Position ambiguous";
+                p = candidate;
+            }
+            if (p == null || !string.Equals(p.Id, positionId, StringComparison.Ordinal) ||
+                p.Quantity != quantity || p.Side != side || !double.IsFinite(p.OpenPrice) ||
+                Math.Abs(p.OpenPrice - (double)average) > 0.0000001) return "Position unchecked";
+            if (p.TakeProfit != null) return "Extra order";
+            Order direct = p.StopLoss;
+            string directId = direct?.Id;
+            if (direct != null && (!SameScope(a, s, direct) || string.IsNullOrEmpty(directId) ||
+                (!string.IsNullOrEmpty(direct.PositionId) &&
+                    !string.Equals(direct.PositionId, positionId, StringComparison.Ordinal)))) return "SL unlinked";
+            int covered = 0;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Order o in orders)
+            {
+                if (o == null) return "State unchecked";
+                if (!string.Equals(o.ConnectionId, a.ConnectionId, StringComparison.Ordinal)) continue;
+                if (o.Account == null || o.Symbol == null) return "State unchecked";
+                if (!SameScope(a, s, o)) continue;
+                if (!string.Equals(o.OrderTypeId, OrderType.Stop, StringComparison.Ordinal) ||
+                    o.Status != OrderStatus.Opened || o.Side != (side == Side.Buy ? Side.Sell : Side.Buy))
+                    return "Working orders unchecked";
+                if (string.IsNullOrEmpty(o.Id) || !seen.Add(o.Id)) return "SL ID unchecked";
+                bool positionLink = string.Equals(o.PositionId, positionId, StringComparison.Ordinal);
+                bool directLink = !string.IsNullOrEmpty(directId) &&
+                    string.Equals(o.Id, directId, StringComparison.Ordinal);
+                if ((!positionLink && !directLink) ||
+                    (!string.IsNullOrEmpty(o.PositionId) && !positionLink)) return "SL unlinked";
+                if (!StopCoverageProbe.SamePrice(o.TriggerPrice, stop)) return "SL price differs";
+                if (!StopCoverageProbe.WholePositive(o.RemainingQuantity)) return "SL qty unchecked";
+                int q = (int)o.RemainingQuantity;
+                if (q > quantity - covered) return "SL overcovered";
+                covered += q; legs++;
+            }
+            if (direct != null && !seen.Contains(directId)) return "SL unlinked";
+            if (!ExactSimulator(a, s) || p.Quantity != quantity || p.Side != side ||
+                !string.Equals(p.Id, positionId, StringComparison.Ordinal) || p.TakeProfit != null ||
+                !string.Equals(p.StopLoss?.Id, directId, StringComparison.Ordinal)) return "State changed";
+            return covered == quantity && legs > 0 ? "" : "SL undercovered";
+        }
+
+        // This is the single isolated submission boundary. Both the SDK
+        // connection-type guard and exact identity are repeated immediately
+        // before the call. A successful response is only a request outcome.
+        internal static string Run(Account a, Symbol s, Side side, int quantity, double stop,
+            Func<bool> finalCheck, Func<bool> sessionActive)
+        {
+            if (!ExactSimulator(a, s) || !sessionActive() || quantity < 1 ||
+                !StopCoverageProbe.SamePrice(stop, stop) || s.NettingType != NettingType.OnePosition ||
+                !s.IsTradingAllowed(a) || s.LotStep != 1 ||
+                !StopCoverageProbe.WholePositive(s.MinLot) || quantity < s.MinLot)
+                return "Sim blocked: account/symbol";
+            var types = s.GetAlowedOrderTypes(OrderTypeUsage.Order);
+            OrderType market = null;
+            if (types == null || types.Count > 128) return "Sim blocked: Market unchecked";
+            foreach (OrderType type in types)
+                if (type != null && string.Equals(type.Id, OrderType.Market, StringComparison.Ordinal) &&
+                    type.Behavior == OrderTypeBehavior.Market)
+                { if (market != null) return "Sim blocked: Market ambiguous"; market = type; }
+            if (market == null) return "Sim blocked: Market unavailable";
+            var request = new PlaceOrderRequestParameters
+            {
+                Account = a, Symbol = s, Side = side, Quantity = quantity,
+                OrderTypeId = OrderType.Market, TimeInForce = TimeInForce.GTC,
+                // Native SL in the same request; never place an independent
+                // stop afterwards. Let the native bracket cover its fills.
+                StopLoss = SlTpHolder.CreateSL(stop, PriceMeasurement.Absolute)
+            };
+            if (request.StopLoss == null || request.StopLoss.PriceMeasurement != PriceMeasurement.Absolute ||
+                request.StopLoss.Type != CloseOrderType.StopLoss || request.StopLoss.IsTrailing ||
+                !StopCoverageProbe.SamePrice(request.StopLoss.Price, stop) ||
+                market.ValidateOrderRequestParameters(request).State != ValidateState.Valid)
+                return "Sim blocked: request invalid";
+            using var collector = new FillCollector(a, s);
+            if (!finalCheck() || !Reserve(a, s)) return "Sim blocked: setup changed";
+            try
+            {
+                // Recheck after the process-wide reservation as well. If the
+                // setup changes here, the one-shot reservation remains spent.
+                if (!finalCheck() || !sessionActive() || !ExactSimulator(request.Account, request.Symbol) ||
+                    !ReferenceEquals(request.Account, a) || !ReferenceEquals(request.Symbol, s) ||
+                    !string.Equals(request.ConnectionId, a.ConnectionId, StringComparison.Ordinal) ||
+                    request.Quantity != quantity || request.Side != side ||
+                    !string.Equals(request.OrderTypeId, OrderType.Market, StringComparison.Ordinal) ||
+                    request.StopLoss == null || request.StopLoss.Type != CloseOrderType.StopLoss ||
+                    request.StopLoss.PriceMeasurement != PriceMeasurement.Absolute || request.StopLoss.IsTrailing ||
+                    !StopCoverageProbe.SamePrice(request.StopLoss.Price, stop) || request.TakeProfit != null)
+                    return "Sim blocked: state changed";
+                // Exactly one explicit request, never retry or send from an event.
+                TradingOperationResult result = Core.Instance.PlaceOrder(request);
+                if (result == null || result.Status != TradingOperationResultStatus.Success ||
+                    string.IsNullOrEmpty(result.OrderId)) return "Sim request unverified";
+                string orderId = result.OrderId;
+                string state = "Fill unverified";
+                for (int i = 0; i < ObserveIterations; i++)
+                {
+                    if (!sessionActive() || !ExactSimulator(a, s)) return "Sim: connection changed";
+                    if (!collector.Snapshot(orderId, side, quantity, out int filled, out string pid, out decimal avg))
+                        return "Sim: fills ambiguous";
+                    if (filled == quantity)
+                    {
+                        string coverage = Coverage(a, s, pid, side, filled, stop, avg, out int legs);
+                        if (coverage.Length == 0)
+                            return "Sim filled " + filled + " | SL " + legs + " leg(s)";
+                        state = filled + "/" + quantity + " | " + coverage;
+                    }
+                    else state = "Filled " + filled + "/" + quantity;
+                    Thread.Sleep(ObserveIntervalMs);
+                }
+                return "Sim: " + state;
+            }
+            finally { lock (attemptGate) inFlight = false; }
+        }
+    }
+
     internal enum TestAction { None, Execute, BreakEven, CloseHalf }
 
     internal static class TestPlanRules
@@ -1009,8 +1303,8 @@ namespace QuantowerMoneyManagement
             }
         }
 
-        // Preserve the strict reader. Do not route a future real-order path
-        // through either of the explicitly TEST-only readers below.
+        // Preserve the strict reader. Only the exact Trading Simulator trial
+        // may use the approved TEST tolerance for submission; never Live.
         internal bool TryRead(out double bid, out double ask, out string issue) =>
             TryReadCore(false, out bid, out ask, out issue, out _);
 
@@ -1580,7 +1874,7 @@ namespace QuantowerMoneyManagement
         [InputParameter("Reward line color", 7)]
         public Color RewardColor = Color.FromArgb(120, 185, 164);
 
-        [InputParameter("Account (read-only)", 8)]
+        [InputParameter("Account (preview / SIM trial)", 8)]
         public Account ReadOnlyAccount;
 
         [InputParameter("Log account snapshot when % clicked (financial data)", 9)]
@@ -1653,13 +1947,18 @@ namespace QuantowerMoneyManagement
             return StopCoverageProbe.PreviewWarning(coverageResult, proposedLong, stopPrice);
         }
 
-        // TEST-only actions use the existing bounded coverage scan. The
-        // painted state is a hint, never a permission to issue an order.
+        // Actions use the existing bounded coverage scan. The painted state
+        // is a hint, never a permission to issue an order.
         private readonly record struct TestSetup(Account Account, Symbol Symbol, bool Pending,
             PendingEntryKind Kind, bool Percent, decimal? Budget, double Stop, double Entry,
             bool Reward, double Target, string MicroFee, string MiniFee, string Slip);
 
         private Rectangle executeButton, breakEvenButton, closeHalfButton;
+        private bool simTrialPending;
+        private long simTrialGeneration;
+        private Account simTrialAccount;
+        private Symbol simTrialSymbol;
+        private string simTrialFeedback = "";
         private TestSetup testDrawSetup, testPressSetup;
         private bool testDrawn, testHasAccepted;
         private long testAcceptedAt;
@@ -1682,6 +1981,9 @@ namespace QuantowerMoneyManagement
 
         private void ResetTestActions()
         {
+            simTrialGeneration++;
+            simTrialPending = false;
+            simTrialAccount = null; simTrialSymbol = null; simTrialFeedback = "";
             testDrawn = testHasAccepted = false;
             testAcceptedAt = 0;
             testClickOwned = false;
@@ -1768,6 +2070,17 @@ namespace QuantowerMoneyManagement
                     (setup.Reward && !TestPlanRules.TickAligned(setup.Target, tick)))
                     testExecuteIssue = "Tick size unchecked";
                 else testExecuteIssue = TestPlanRules.EntryScope(testDrawScope, proposedLong.Value, setup.Stop);
+                if (SimulatorEntryTrial.IsCandidate(setup.Account, setup.Symbol))
+                {
+                    // This first Simulator experiment is entry only. Do not
+                    // expose the previous dry-run BE/50% buttons as real actions.
+                    testBeIssue = testHalfIssue = "Sim management not enabled";
+                    if (simTrialPending) testExecuteIssue = "Sim request pending";
+                    else if (testExecuteIssue.Length == 0)
+                        testExecuteIssue = SimulatorEntryTrial.EntryIssue(setup.Account, setup.Symbol,
+                            setup.Pending, setup.Reward, testDrawScope);
+                    return;
+                }
                 if (!testDrawScope.PositionLong.HasValue)
                 {
                     testBeIssue = testHalfIssue = "No open position";
@@ -1792,9 +2105,15 @@ namespace QuantowerMoneyManagement
 
         // Re-evaluate the exact trade inputs rather than using cachedQty,
         // UI text or unchecked preview. Percent stays blocked until real Equity
-        // is independently verified. The current build never submits a plan.
-        private string FreshEntryTest(TestSetup setup, StopCoverageProbe.Result scope, bool? expectedLong)
+        // is independently verified. Only the isolated Simulator worker can
+        // submit a request after repeating these checks.
+        private string FreshEntryTest(TestSetup setup, StopCoverageProbe.Result scope, bool? expectedLong) =>
+            FreshEntryTest(setup, scope, expectedLong, out _, out _);
+
+        private string FreshEntryTest(TestSetup setup, StopCoverageProbe.Result scope, bool? expectedLong,
+            out int plannedQuantity, out Side plannedSide)
         {
+            plannedQuantity = 0; plannedSide = Side.Buy;
             Symbol s = setup.Symbol;
             if (!DollarAccount(setup.Account)) return "USD account unchecked";
             if (setup.Percent || !setup.Budget.HasValue || setup.Budget.Value <= 0m)
@@ -1824,10 +2143,70 @@ namespace QuantowerMoneyManagement
             if (setup.Reward && (!TickMetadata(s, setup.Target, tick) ||
                 !RiskEngine.TryRatio(entry, (decimal)setup.Stop, (decimal)setup.Target,
                     tick, tickValue, fee, slip, out _))) return "TP not ready";
+            plannedQuantity = quantity;
+            plannedSide = isLong ? Side.Buy : Side.Sell;
             string kind = setup.Pending ? PendingEntryRules.Label(setup.Kind) :
                 (isLong ? "Buy Market" : "Sell Market");
             return "Test: " + kind + " x" + quantity.ToString(CultureInfo.InvariantCulture) +
                 (testClockTolerance ? " | Clock skew" : "");
+        }
+
+        // The worker never performs an order call while holding the UI lock.
+        // Validate the captured setup and fresh price again at the submission
+        // boundary. A change to quantity/direction after release aborts this
+        // experiment rather than sending the previously computed quantity.
+        private void StartSimulatorTrial(TestSetup setup, StopCoverageProbe.Result scope, bool? direction)
+        {
+            if (simTrialPending) { testFeedback = "Sim request pending"; return; }
+            string issue = SimulatorEntryTrial.EntryIssue(setup.Account, setup.Symbol, setup.Pending, setup.Reward, scope);
+            if (issue.Length != 0) { testFeedback = "Sim blocked: " + issue; return; }
+            // Approved Simulator-only quote skew tolerance is already used by
+            // FreshEntryTest. Its use for sending is guarded by ExactSimulator.
+            string plan = FreshEntryTest(setup, scope, direction, out int quantity, out Side side);
+            if (quantity < 1 || !plan.StartsWith("Test: ", StringComparison.Ordinal))
+            { testFeedback = "Sim blocked: " + plan; return; }
+            long generation = ++simTrialGeneration;
+            simTrialPending = true;
+            simTrialAccount = setup.Account; simTrialSymbol = setup.Symbol;
+            simTrialFeedback = "Sim: checking entry";
+            testFeedback = "";
+            bool SessionActive()
+            {
+                lock (ui) return active && simTrialPending && simTrialGeneration == generation &&
+                    ReferenceEquals(ReadOnlyAccount, setup.Account) && ReferenceEquals(Symbol, setup.Symbol);
+            }
+            bool FinalCheck()
+            {
+                lock (ui)
+                {
+                    if (!active || !simTrialPending || simTrialGeneration != generation ||
+                        !SameSetup(setup, CurrentTestSetup()) || drag != DragTarget.None || riskDialog != null ||
+                        !SimulatorEntryTrial.ExactSimulator(setup.Account, setup.Symbol)) return false;
+                    var fresh = StopCoverageProbe.Capture(setup.Account, setup.Symbol);
+                    if (!TestPlanRules.SameScope(scope, fresh) || fresh.PositionLong.HasValue) return false;
+                    string checkedPlan = FreshEntryTest(setup, fresh, direction, out int q, out Side checkedSide);
+                    return checkedPlan.StartsWith("Test: ", StringComparison.Ordinal) && q == quantity && checkedSide == side;
+                }
+            }
+            try
+            {
+                if (!ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    string result;
+                    try { result = SimulatorEntryTrial.Run(setup.Account, setup.Symbol, side, quantity,
+                        setup.Stop, FinalCheck, SessionActive); }
+                    catch (Exception) { result = "Sim: request/state unverified"; }
+                    lock (ui)
+                    {
+                        if (simTrialGeneration != generation) return;
+                        simTrialPending = false;
+                        simTrialFeedback = result;
+                        refreshRequested = true;
+                    }
+                }))
+                { simTrialPending = false; simTrialFeedback = "Sim worker unavailable"; }
+            }
+            catch (Exception) { simTrialPending = false; simTrialFeedback = "Sim worker unavailable"; }
         }
 
         private string FreshPositionTest(TestAction action, TestSetup setup, StopCoverageProbe.Result scope)
@@ -1976,6 +2355,12 @@ namespace QuantowerMoneyManagement
                     testFeedback = "Test blocked: Position changed";
                     return;
                 }
+                if (SimulatorEntryTrial.IsCandidate(current.Account, current.Symbol))
+                {
+                    if (action == TestAction.Execute) StartSimulatorTrial(current, scope, testPressLong);
+                    else testFeedback = "Sim management not enabled";
+                    return;
+                }
                 string result = action == TestAction.Execute
                     ? FreshEntryTest(current, scope, testPressLong)
                     : FreshPositionTest(action, current, scope);
@@ -2056,7 +2441,7 @@ namespace QuantowerMoneyManagement
         public QuantowerMoneyManagement() : base()
         {
             Name = "Quantower Money Management";
-            Description = "Read-only risk preview and local TEST action plans. No trading.";
+            Description = "Risk preview. One controlled Trading Simulator Market+SL trial; no Live execution.";
             SeparateWindow = false;
             OnBackGround = false;
             AllowFitAuto = false;
@@ -3082,7 +3467,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.17", font, text,
+                DrawCell(g, "MM v0.4.18", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -3168,7 +3553,11 @@ namespace QuantowerMoneyManagement
                 DrawTestButton(g, executeButton, "Execute", testExecuteIssue, res);
                 DrawTestButton(g, breakEvenButton, "BE", testBeIssue, res);
                 DrawTestButton(g, closeHalfButton, "Close 50%", testHalfIssue, res);
-                string testStatus = testFeedback.Length != 0 ? testFeedback :
+                bool sim = SimulatorEntryTrial.IsCandidate(ReadOnlyAccount, Symbol);
+                bool simFeedbackMatches = sim && ReferenceEquals(simTrialAccount, ReadOnlyAccount) &&
+                    ReferenceEquals(simTrialSymbol, Symbol) && simTrialFeedback.Length != 0;
+                string testStatus = simFeedbackMatches ? simTrialFeedback :
+                    testFeedback.Length != 0 ? testFeedback : sim ? "SIM only | Market + SL trial" :
                     ReadOnlyAccount == null ? "Test only | Select account" : "Test only | No orders sent";
                 DrawCell(g, testStatus, small, text,
                     new Rectangle(x + U(7), y + U(341), w - U(14), U(16)), layout.Near);
