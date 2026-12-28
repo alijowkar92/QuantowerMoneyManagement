@@ -1,6 +1,6 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.4).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.5).
 // No order submission, modification or cancellation.
-// Estimates for ONE new Market or Limit entry only. No account/day authorization.
+// Estimates for ONE new Market or Pending (Limit or Stop) entry only. No account/day authorization.
 // Account equity, daily risk, existing positions/orders, and P95 execution
 // sampling are not yet integrated or validated.
 
@@ -71,6 +71,75 @@ namespace QuantowerMoneyManagement
                 return true;
             }
             catch (OverflowException) { return false; }
+        }
+    }
+
+    internal enum PendingEntryKind { None, BuyLimit, SellLimit, BuyStop, SellStop }
+
+    // Preview only: use a conservative quote-side boundary. Actual stop trigger,
+    // fill price and broker/exchange order rules are not modeled here.
+    internal static class PendingEntryRules
+    {
+        internal static PendingEntryKind Classify(double entry, double stop, double bid, double ask)
+        {
+            if (!ValidInputs(entry, stop, bid, ask) || stop == entry)
+                return PendingEntryKind.None;
+            if (stop < entry)
+            {
+                if (entry < ask) return PendingEntryKind.BuyLimit;
+                if (entry > ask) return PendingEntryKind.BuyStop;
+            }
+            else
+            {
+                if (entry > bid) return PendingEntryKind.SellLimit;
+                if (entry < bid) return PendingEntryKind.SellStop;
+            }
+            return PendingEntryKind.None;
+        }
+
+        internal static bool IsLong(PendingEntryKind kind) =>
+            kind == PendingEntryKind.BuyLimit || kind == PendingEntryKind.BuyStop;
+
+        internal static string Label(PendingEntryKind kind) => kind switch
+        {
+            PendingEntryKind.BuyLimit => "Buy Limit",
+            PendingEntryKind.SellLimit => "Sell Limit",
+            PendingEntryKind.BuyStop => "Buy Stop",
+            PendingEntryKind.SellStop => "Sell Stop",
+            _ => "Entry"
+        };
+
+        private static bool ValidInputs(double entry, double stop, double bid, double ask) =>
+            double.IsFinite(entry) && entry > 0 && double.IsFinite(stop) && stop > 0 &&
+            double.IsFinite(bid) && bid > 0 && double.IsFinite(ask) && ask >= bid;
+
+        // Never reclassify a captured type on a quote update. Equality/marketable
+        // boundaries and a changed SL direction suppress the estimate instead.
+        internal static string Validate(PendingEntryKind kind, double entry, double stop, double bid, double ask)
+        {
+            if (!ValidInputs(entry, stop, bid, ask)) return "Invalid Pending prices";
+            if (stop == entry) return "Entry and SL must differ";
+            if (kind == PendingEntryKind.None) return "Move Entry to classify";
+            if (IsLong(kind) != (stop < entry)) return "SL crossed Entry | Move Entry";
+            switch (kind)
+            {
+                case PendingEntryKind.BuyLimit:
+                    if (entry >= ask) return "Buy Limit: Entry crossed";
+                    if (stop >= bid) return "Price at or below SL";
+                    return "";
+                case PendingEntryKind.SellLimit:
+                    if (entry <= bid) return "Sell Limit: Entry crossed";
+                    if (stop <= ask) return "Price at or above SL";
+                    return "";
+                case PendingEntryKind.BuyStop:
+                    // A protective SL may lie between today's quote and a future
+                    // buy-stop trigger. Validate it relative to Entry, not Bid.
+                    return entry <= ask ? "Buy Stop: Entry crossed" : "";
+                case PendingEntryKind.SellStop:
+                    return entry >= bid ? "Sell Stop: Entry crossed" : "";
+                default:
+                    return "Move Entry to classify";
+            }
         }
     }
 
@@ -509,7 +578,7 @@ namespace QuantowerMoneyManagement
         [InputParameter("Panel color", 5)]
         public Color PanelColor = Color.FromArgb(31, 44, 54);
 
-        [InputParameter("Limit entry line color", 6)]
+        [InputParameter("Pending entry line color", 6)]
         public Color EntryColor = Color.FromArgb(123, 170, 207);
 
         [InputParameter("Reward line color", 7)]
@@ -543,10 +612,13 @@ namespace QuantowerMoneyManagement
         private double stopPrice = double.NaN;
         private double entryPrice = double.NaN;
         private double rewardPrice = double.NaN;
-        private bool limitMode;
+        private bool pendingMode;
+        private PendingEntryKind pendingKind;
+        private bool pendingAwaitingStop;
+        private Symbol pendingSymbol;
         private bool rewardEnabled;
         private Rectangle button, rewardButton, handle, entryHandle, rewardHandle;
-        private Rectangle panel, usdButton, percentButton, riskButton, marketButton, limitButton;
+        private Rectangle panel, usdButton, percentButton, riskButton, marketButton, pendingButton;
 
         // Risk is session-local; changing currency clears it.
         private bool percentMode;
@@ -571,7 +643,7 @@ namespace QuantowerMoneyManagement
         public QuantowerMoneyManagement() : base()
         {
             Name = "Quantower Money Management";
-            Description = "Read-only SL and market-entry size preview. No trading.";
+            Description = "Read-only SL and Market/Pending entry size preview. No trading.";
             SeparateWindow = false;
             OnBackGround = false;
             AllowFitAuto = false;
@@ -608,7 +680,10 @@ namespace QuantowerMoneyManagement
         {
             drag = DragTarget.None;
             stopPrice = entryPrice = rewardPrice = double.NaN;
-            limitMode = rewardEnabled = percentMode = false;
+            pendingMode = rewardEnabled = percentMode = false;
+            pendingKind = PendingEntryKind.None;
+            pendingAwaitingStop = false;
+            pendingSymbol = null;
             riskBudget = null;
             panelPositionSet = false;
             panelCollapsed = false;
@@ -683,7 +758,7 @@ namespace QuantowerMoneyManagement
         {
             button = rewardButton = handle = entryHandle = rewardHandle = Rectangle.Empty;
             panel = panelHeader = collapseButton = chartBounds = Rectangle.Empty;
-            usdButton = percentButton = riskButton = marketButton = limitButton = Rectangle.Empty;
+            usdButton = percentButton = riskButton = marketButton = pendingButton = Rectangle.Empty;
         }
 
         // All subscription changes occur under ui.
@@ -744,7 +819,7 @@ namespace QuantowerMoneyManagement
                     // Invalidate hidden/stale controls immediately, before paint.
                     // Do not change any line prices, risk inputs or modes.
                     button = rewardButton = usdButton = percentButton = riskButton =
-                        marketButton = limitButton = Rectangle.Empty;
+                        marketButton = pendingButton = Rectangle.Empty;
                     if (drag != DragTarget.None)
                     {
                         drag = DragTarget.None;
@@ -772,13 +847,14 @@ namespace QuantowerMoneyManagement
                     e.Handled = true;
                     e.NeedRedraw = true;
                 }
-                else if (marketButton.Contains(point) || limitButton.Contains(point))
+                else if (marketButton.Contains(point) || pendingButton.Contains(point))
                 {
-                    bool nextMode = limitButton.Contains(point);
-                    if (nextMode != limitMode)
+                    bool nextMode = pendingButton.Contains(point);
+                    if (nextMode != pendingMode)
                     {
-                        limitMode = nextMode;
-                        entryPrice = limitMode ? CenterPrice(e.Window) : double.NaN;
+                        pendingMode = nextMode;
+                        entryPrice = pendingMode ? CenterPrice(e.Window) : double.NaN;
+                        CapturePendingKind();
                         calcReady = false;
                         e.NeedRedraw = true;
                     }
@@ -808,6 +884,7 @@ namespace QuantowerMoneyManagement
                     else
                     {
                         stopPrice = CenterPrice(e.Window);
+                        CompleteInitialPendingStop();
                     }
                     calcReady = false;
                     e.Handled = true;
@@ -877,8 +954,16 @@ namespace QuantowerMoneyManagement
                     // Request a redraw only if a real, tick-rounded price changes.
                     if (nextPrice != previous)
                     {
-                        if (drag == DragTarget.Stop) stopPrice = nextPrice;
-                        else if (drag == DragTarget.Entry) entryPrice = nextPrice;
+                        if (drag == DragTarget.Stop)
+                        {
+                            stopPrice = nextPrice;
+                            CompleteInitialPendingStop();
+                        }
+                        else if (drag == DragTarget.Entry)
+                        {
+                            entryPrice = nextPrice;
+                            CapturePendingKind();
+                        }
                         else if (drag == DragTarget.Reward) rewardPrice = nextPrice;
                         calcReady = false;
                         e.NeedRedraw = true;
@@ -956,6 +1041,72 @@ namespace QuantowerMoneyManagement
             return true;
         }
 
+        // Called only for explicit Pending selection or a tick-rounded Entry edit.
+        // If SL is not yet positioned, defer the first classification until that
+        // manual setup is completed. No quote event or paint can change the type.
+        private void CapturePendingKind()
+        {
+            pendingKind = PendingEntryKind.None;
+            pendingSymbol = null;
+            pendingAwaitingStop = pendingMode && double.IsFinite(entryPrice) &&
+                (!double.IsFinite(stopPrice) || stopPrice == entryPrice);
+            if (!pendingMode || pendingAwaitingStop || !double.IsFinite(entryPrice)) return;
+            try
+            {
+                Symbol s = Symbol;
+                if (!TryReadFreshQuote(s, out double bid, out double ask, out _)) return;
+                pendingKind = PendingEntryRules.Classify(entryPrice, stopPrice, bid, ask);
+                if (pendingKind != PendingEntryKind.None) pendingSymbol = s;
+            }
+            catch (Exception)
+            {
+                pendingKind = PendingEntryKind.None;
+                pendingSymbol = null;
+            }
+        }
+
+        private void CompleteInitialPendingStop()
+        {
+            if (pendingAwaitingStop && double.IsFinite(stopPrice) && stopPrice != entryPrice)
+                CapturePendingKind();
+        }
+
+        private static bool TryReadFreshQuote(Symbol s, out double bid, out double ask, out string status)
+        {
+            bid = ask = double.NaN;
+            if (s == null || s.Connection == null || s.Connection.State != ConnectionState.Connected)
+            {
+                status = "Waiting for connected quotes";
+                return false;
+            }
+            DateTime time = s.QuoteDateTime;
+            bid = s.Bid;
+            ask = s.Ask;
+            if (time != s.QuoteDateTime)
+            {
+                status = "Waiting for stable quote";
+                return false;
+            }
+            if (time.Kind == DateTimeKind.Unspecified || time == DateTime.MinValue)
+            {
+                status = "Quote timestamp unverified";
+                return false;
+            }
+            TimeSpan age = DateTime.UtcNow - time.ToUniversalTime();
+            if (age < TimeSpan.Zero || age > QuoteAgeLimit)
+            {
+                status = "Waiting for fresh quotes";
+                return false;
+            }
+            if (!double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid)
+            {
+                status = "Invalid Bid / Ask";
+                return false;
+            }
+            status = "";
+            return true;
+        }
+
         private string Preview(out int? quantity, out string ratioText, out string rewardStatus)
         {
             quantity = null;
@@ -970,40 +1121,19 @@ namespace QuantowerMoneyManagement
                 if (!TryContract(s, out decimal tick, out decimal tickValue))
                     return "Unsupported or unverified symbol";
 
-                if (s.Connection == null || s.Connection.State != ConnectionState.Connected)
-                    return "Waiting for connected quotes";
-
-                DateTime time = s.QuoteDateTime;
-                double bid = s.Bid;
-                double ask = s.Ask;
-                if (time != s.QuoteDateTime) return "Waiting for stable quote";
-                if (time.Kind == DateTimeKind.Unspecified ||
-                    time == DateTime.MinValue) return "Quote timestamp unverified";
-                TimeSpan age = DateTime.UtcNow - time.ToUniversalTime();
-                if (age < TimeSpan.Zero || age > QuoteAgeLimit)
-                    return "Waiting for fresh quotes";
-
-                if (!double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid)
-                    return "Invalid Bid / Ask";
+                if (!TryReadFreshQuote(s, out double bid, out double ask, out string quoteStatus))
+                    return quoteStatus;
 
                 decimal entry;
                 string direction;
-                if (limitMode)
+                if (pendingMode)
                 {
-                    if (!double.IsFinite(entryPrice)) return "Set Limit entry";
-                    if (stopPrice < entryPrice)
-                    {
-                        if (entryPrice >= ask) return "Buy Limit must be below Ask";
-                        if (stopPrice >= bid) return "Price at or below SL";
-                        direction = "LONG";
-                    }
-                    else if (stopPrice > entryPrice)
-                    {
-                        if (entryPrice <= bid) return "Sell Limit must be above Bid";
-                        if (stopPrice <= ask) return "Price at or above SL";
-                        direction = "SHORT";
-                    }
-                    else return "Entry and SL must differ";
+                    if (!double.IsFinite(entryPrice)) return "Set Pending entry";
+                    if (pendingKind != PendingEntryKind.None && !ReferenceEquals(pendingSymbol, s))
+                        return "Symbol changed | Move Entry";
+                    string pendingStatus = PendingEntryRules.Validate(pendingKind, entryPrice, stopPrice, bid, ask);
+                    if (pendingStatus.Length != 0) return pendingStatus;
+                    direction = PendingEntryRules.IsLong(pendingKind) ? "LONG" : "SHORT";
                     entry = (decimal)entryPrice;
                 }
                 else if (stopPrice < bid)
@@ -1307,7 +1437,7 @@ namespace QuantowerMoneyManagement
                     headerLimit = button.Left;
                     int half = (valueW - U(4)) / 2;
                     marketButton = new Rectangle(valueX, y + U(38), half, U(26));
-                    limitButton = new Rectangle(valueX + half + U(4), y + U(38), valueW - half - U(4), U(26));
+                    pendingButton = new Rectangle(valueX + half + U(4), y + U(38), valueW - half - U(4), U(26));
                     usdButton = new Rectangle(valueX, y + U(69), half, U(26));
                     percentButton = new Rectangle(valueX + half + U(4), y + U(69), valueW - half - U(4), U(26));
                     riskButton = new Rectangle(valueX, y + U(100), valueW, U(28));
@@ -1324,7 +1454,7 @@ namespace QuantowerMoneyManagement
                 // Fixed adjacent lanes, right to left: SL, TP, Entry. They stay
                 // independently draggable even at equal or nearby prices.
                 if (rewardEnabled) rewardHandle = DrawPriceLine(g, r, window, rewardPrice, 1, res.Reward);
-                if (limitMode) entryHandle = DrawPriceLine(g, r, window, entryPrice, 2, res.Entry);
+                if (pendingMode) entryHandle = DrawPriceLine(g, r, window, entryPrice, 2, res.Entry);
                 handle = DrawPriceLine(g, r, window, stopPrice, 0, res.Stop);
                 DrawPriceHandle(g, rewardHandle, "TP", res);
                 DrawPriceHandle(g, entryHandle, "Entry", res);
@@ -1334,7 +1464,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.4", font, text,
+                DrawCell(g, "MM v0.4.5", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -1357,19 +1487,21 @@ namespace QuantowerMoneyManagement
                     : (percentMode ? "Set %" : "Set USD");
                 string stopText = double.IsFinite(stopPrice)
                     ? stopPrice.ToString("0.##", CultureInfo.InvariantCulture) : "—";
-                string entryText = !limitMode ? "Market" : double.IsFinite(entryPrice)
+                string entryText = !pendingMode ? "Market" : double.IsFinite(entryPrice)
                     ? entryPrice.ToString("0.##", CultureInfo.InvariantCulture) : "—";
 
                 int labelWidth = valueX - x - U(10);
                 DrawCell(g, "Order type", font, text, new Rectangle(x + U(7), y + U(38), labelWidth, U(26)), layout.Near);
-                DrawButton(g, marketButton, "Market", small, text, limitMode ? background : selected, border, layout);
-                DrawButton(g, limitButton, "Limit", small, text, limitMode ? selected : background, border, layout);
+                DrawButton(g, marketButton, "Market", small, text, pendingMode ? background : selected, border, layout);
+                DrawButton(g, pendingButton, "Pending", small, text, pendingMode ? selected : background, border, layout);
                 DrawCell(g, "Risk mode", font, text, new Rectangle(x + U(7), y + U(69), labelWidth, U(26)), layout.Near);
                 DrawButton(g, usdButton, "$", font, text, percentMode ? background : selected, border, layout);
                 DrawButton(g, percentButton, "%", font, text, percentMode ? selected : background, border, layout);
                 DrawCell(g, "Risk", font, text, new Rectangle(x + U(7), y + U(100), labelWidth, U(28)), layout.Near);
                 DrawButton(g, riskButton, risk, font, text, selected, border, layout);
-                DrawValueRow(g, "Entry", entryText, x, y + U(132), valueX, valueW, res);
+                // Reuse the existing Entry row to expose the latched order type.
+                string entryLabel = pendingMode ? PendingEntryRules.Label(pendingKind) : "Entry";
+                DrawValueRow(g, entryLabel, entryText, x, y + U(132), valueX, valueW, res);
                 DrawValueRow(g, "Stop Loss", stopText, x, y + U(154), valueX, valueW, res);
                 DrawValueRow(g, "Contracts (est.)", quantity?.ToString(CultureInfo.InvariantCulture) ?? "—",
                     x, y + U(176), valueX, valueW, res);
