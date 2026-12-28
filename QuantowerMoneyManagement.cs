@@ -1,8 +1,9 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.7).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.8).
 // No order submission, modification or cancellation.
 // Estimates for ONE new Market or Pending (Limit or Stop) entry only. No account/day authorization.
-// Account equity, daily risk, existing positions/orders, and P95 execution
-// sampling are not yet integrated or validated.
+// Account diagnostics are read-only and user-triggered. No Balance-to-Equity
+// conversion; percent sizing remains disabled. Daily risk, existing positions/
+// orders, and P95 execution sampling are not yet integrated or validated.
 
 using System;
 using System.Drawing;
@@ -71,6 +72,173 @@ namespace QuantowerMoneyManagement
                 return true;
             }
             catch (OverflowException) { return false; }
+        }
+    }
+
+    // Account discovery only. No account field is promoted to Equity, no
+    // positions/PnL are added to Balance, and no money value reaches RiskEngine.
+    internal static class AccountProbe
+    {
+        internal const string NotChecked = "Click % to check account";
+        internal const string NoSelection = "Select account in Settings";
+        internal const string NoEquity = "Equity not verified";
+
+        internal readonly struct Result
+        {
+            internal readonly string Status;
+            internal readonly string Report;
+            internal Result(string status, string report)
+            {
+                Status = status;
+                Report = report;
+            }
+        }
+
+        // Match only the explicitly selected account, by both identities.
+        // Never pick the first account or infer the user's trading account.
+        internal static bool SameIdentity(string selectedId, string selectedConnection,
+            string id, string connection)
+        {
+            return !string.IsNullOrEmpty(selectedId) && !string.IsNullOrEmpty(selectedConnection) &&
+                string.Equals(selectedId, id, StringComparison.Ordinal) &&
+                string.Equals(selectedConnection, connection, StringComparison.Ordinal);
+        }
+
+        internal static string DataStatus(double balance, string isoCode)
+        {
+            if (!double.IsFinite(balance)) return "Balance unavailable";
+            if (!string.Equals(isoCode, "USD", StringComparison.OrdinalIgnoreCase))
+                return "Account currency unchecked";
+            // Even a finite USD Balance (including zero) has unknown Equity
+            // semantics until validated against the actual Rithmic account.
+            return NoEquity;
+        }
+
+        private static bool IsFinancialField(string key, string name)
+        {
+            string label = (key + " " + name).ToUpperInvariant();
+            return label.Contains("EQUITY") || label.Contains("LIQUIDAT") ||
+                label.Contains("BALANCE") || label.Contains("PNL") ||
+                label.Contains("P&L") || label.Contains("PROFIT") ||
+                label.Contains("LOSS") || label.Contains("REALIZED") ||
+                label.Contains("REALISED") || label.Contains("CASH") ||
+                label.Contains("NET VALUE") || label.Contains("NETVALUE") ||
+                label.Contains("ACCOUNTVALUE") || label.Contains("ACCOUNT VALUE") ||
+                label.Contains("OPEN TRADE");
+        }
+
+        private static string SafeLabel(string label)
+        {
+            if (string.IsNullOrEmpty(label)) return "(unnamed)";
+            // Keep field identifiers, not the identity of the account.
+            // Avoid control characters/multiline and oversized log content.
+            if (label.Length > 96) return "(omitted)";
+            foreach (char c in label)
+                if (char.IsControl(c)) return "(omitted)";
+            return label;
+        }
+
+        // Diagnostic values are raw, not parsed as money from formatted
+        // strings. Non-numeric types are intentionally not logged.
+        private static string RawNumber(object value)
+        {
+            if (value is double d)
+                return double.IsFinite(d) ? d.ToString("R", CultureInfo.InvariantCulture) : "unavailable";
+            if (value is float f)
+                return float.IsFinite(f) ? f.ToString("R", CultureInfo.InvariantCulture) : "unavailable";
+            if (value is decimal || value is long || value is ulong ||
+                value is int || value is uint || value is short || value is ushort ||
+                value is byte || value is sbyte)
+                return Convert.ToString(value, CultureInfo.InvariantCulture);
+            return "unavailable/non-numeric";
+        }
+
+        private static Result StatusOnly(string status, bool diagnostic)
+        {
+            return new Result(status, diagnostic ?
+                "MM account snapshot | " + status + " | Equity unverified" : null);
+        }
+
+        // Called only on an explicit % click, not during quote processing,
+        // OnUpdate or OnPaintChart. Optional log is a local platform snapshot,
+        // never a stream, and contains no Account.Id or Account.Name.
+        internal static Result Capture(Account selected, Symbol chartSymbol, bool diagnostic)
+        {
+            try
+            {
+                if (selected == null) return StatusOnly(NoSelection, diagnostic);
+                string id = selected.Id;
+                string connectionId = selected.ConnectionId;
+                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(connectionId))
+                    return StatusOnly("Account identity unavailable", diagnostic);
+
+                // Use the canonical chart connection, matching the selected
+                // account. No other connection or stale account is substituted.
+                if (chartSymbol == null || string.IsNullOrEmpty(chartSymbol.ConnectionId) ||
+                    !string.Equals(chartSymbol.ConnectionId, connectionId, StringComparison.Ordinal))
+                    return StatusOnly("Account/chart mismatch", diagnostic);
+                if (chartSymbol.Connection == null || chartSymbol.Connection.State != ConnectionState.Connected)
+                    return StatusOnly("Account connection unavailable", diagnostic);
+
+                Account live = null;
+                Account[] accounts = Core.Instance.Accounts;
+                if (accounts != null)
+                {
+                    foreach (Account candidate in accounts)
+                    {
+                        if (candidate == null || !SameIdentity(id, connectionId,
+                            candidate.Id, candidate.ConnectionId)) continue;
+                        if (live != null) return StatusOnly("Account selection ambiguous", diagnostic);
+                        live = candidate;
+                    }
+                }
+                if (live == null) return StatusOnly("Account not available", diagnostic);
+
+                double balance = live.Balance;
+                string currency = live.AccountCurrency?.IsoCode;
+                string status = DataStatus(balance, currency);
+
+                if (!diagnostic) return new Result(status, null);
+
+                var report = new StringBuilder("MM account snapshot (raw; NOT Equity) | Balance: ");
+                report.Append(RawNumber(balance)).Append(" | Currency: ").Append(SafeLabel(currency));
+                report.Append(" | Netting: ").Append(live.NettingType.ToString());
+                report.Append(" | Status: ").Append(status);
+                report.Append(" | Candidate additional fields (raw, unverified): ");
+                int scanned = 0, matched = 0;
+                bool truncated = false;
+                try
+                {
+                    var fields = live.AdditionalInfo;
+                    if (fields != null)
+                    {
+                        foreach (var item in fields)
+                        {
+                            if (++scanned > 256 || matched >= 24) { truncated = true; break; }
+                            if (item == null) continue;
+                            string key = Convert.ToString(item.Id, CultureInfo.InvariantCulture);
+                            string name = Convert.ToString(item.NameKey, CultureInfo.InvariantCulture);
+                            if (!IsFinancialField(key, name)) continue;
+                            if (matched++ != 0) report.Append("; ");
+                            report.Append(SafeLabel(key)).Append(" [").Append(SafeLabel(name)).Append("] = ");
+                            report.Append(RawNumber(item.Value));
+                        }
+                    }
+                    if (matched == 0) report.Append("none found");
+                    if (truncated) report.Append(" | scan limited");
+                }
+                catch (Exception)
+                {
+                    // A broker can change AdditionalInfo while it is inspected.
+                    // Do not infer missing data from a partial diagnostic.
+                    report.Append(" | additional field scan incomplete");
+                }
+                return new Result(status, report.ToString());
+            }
+            catch (Exception)
+            {
+                return StatusOnly("Account data unavailable", diagnostic);
+            }
         }
     }
 
@@ -821,6 +989,24 @@ namespace QuantowerMoneyManagement
         [InputParameter("Reward line color", 7)]
         public Color RewardColor = Color.FromArgb(120, 185, 164);
 
+        [InputParameter("Account (read-only)", 8)]
+        public Account ReadOnlyAccount;
+
+        [InputParameter("Log account snapshot when % clicked (financial data)", 9)]
+        public bool AccountDiagnostics = false;
+
+        private Account probedAccount;
+        private Symbol probedSymbol;
+        private string accountProbeStatus = AccountProbe.NotChecked;
+
+        private string AccountStatus()
+        {
+            if (ReadOnlyAccount == null) return AccountProbe.NoSelection;
+            if (!ReferenceEquals(probedAccount, ReadOnlyAccount) ||
+                !ReferenceEquals(probedSymbol, Symbol)) return AccountProbe.NotChecked;
+            return accountProbeStatus;
+        }
+
         private Symbol quoteSymbol;
         private QuoteFeed quoteFeed;
         private readonly MarketEstimateDisplay marketDisplay = new MarketEstimateDisplay();
@@ -934,6 +1120,9 @@ namespace QuantowerMoneyManagement
             marketDisplay.Reset();
             displayKeySet = false;
             riskBudget = null;
+            probedAccount = null;
+            probedSymbol = null;
+            accountProbeStatus = AccountProbe.NotChecked;
             panelPositionSet = false;
             panelCollapsed = false;
             panelOffset = Point.Empty;
@@ -1056,6 +1245,7 @@ namespace QuantowerMoneyManagement
             if (e.Button != NativeMouseButtons.Left ||
                 e.Window == null || !e.Window.IsMainWindow || e.Handled) return;
 
+            string accountReport = null;
             lock (ui)
             {
                 if (!active || !ReferenceEquals(e.Chart, chart)) return;
@@ -1105,6 +1295,18 @@ namespace QuantowerMoneyManagement
                         riskBudget = null;
                         calcReady = false;
                         inputStatus = "";
+                        e.NeedRedraw = true;
+                    }
+                    if (nextMode)
+                    {
+                        // Explicit click (including a repeat click) takes a new
+                        // read-only snapshot. Dollar mode does no account scan.
+                        probedAccount = ReadOnlyAccount;
+                        probedSymbol = Symbol;
+                        AccountProbe.Result probe = AccountProbe.Capture(
+                            probedAccount, probedSymbol, AccountDiagnostics);
+                        accountProbeStatus = probe.Status;
+                        accountReport = probe.Report;
                         e.NeedRedraw = true;
                     }
                     e.Handled = true;
@@ -1187,6 +1389,19 @@ namespace QuantowerMoneyManagement
                         entryHandle.Contains(point) ? DragTarget.Entry : DragTarget.Reward;
                     e.Handled = true;
                     e.NeedMouseCapture = true;
+                }
+            }
+            // Optional diagnostics only, outside the UI lock. No account data
+            // is logged by default and no account identifier is included.
+            if (accountReport != null)
+            {
+                try { Core.Instance.Loggers.Log(accountReport, LoggingLevel.System); }
+                catch (Exception)
+                {
+                    lock (ui)
+                    {
+                        if (active && percentMode) accountProbeStatus = "Account snapshot log failed";
+                    }
                 }
             }
         }
@@ -1503,8 +1718,10 @@ namespace QuantowerMoneyManagement
                 }
                 // Preserve actionable risk/account messages. If only a Market
                 // ratio is visible with an unverified source time, mark it too.
-                string riskStatus = !riskBudget.HasValue || riskBudget.Value <= 0 ? "Set risk" :
-                    percentMode ? "Account equity not verified" :
+                // No percent risk budget exists in this build. A successful
+                // read-only Balance probe does not unlock percent sizing.
+                string riskStatus = percentMode ? AccountStatus() :
+                    !riskBudget.HasValue || riskBudget.Value <= 0 ? "Set risk" :
                     !cachedSizeValid ? "Risk inputs invalid" : null;
                 if (riskStatus != null)
                 {
@@ -1792,7 +2009,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.7", font, text,
+                DrawCell(g, "MM v0.4.8", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -1829,6 +2046,15 @@ namespace QuantowerMoneyManagement
                 if (!pendingMode && marketDisplay.Update(marketQuoteUnavailable, usableEstimate,
                     now, ref quantity, ref rr, ref rewardStatus))
                     status = "Last estimate | Market not ready";
+                // Reuse the existing spare status row in % mode only. Keep
+                // the main line for SL/quote/TP/input errors, and never
+                // increase panel size or show moving account-balance numbers.
+                if (percentMode && rewardStatus.Length == 0)
+                {
+                    string accountStatus = AccountStatus();
+                    if (!string.Equals(status, accountStatus, StringComparison.Ordinal))
+                        rewardStatus = accountStatus;
+                }
                 string risk = riskBudget.HasValue
                     ? riskBudget.Value.ToString("0.##", CultureInfo.InvariantCulture) + (percentMode ? " %" : " $")
                     : (percentMode ? "Set %" : "Set USD");
