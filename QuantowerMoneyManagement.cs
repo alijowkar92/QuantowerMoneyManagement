@@ -1,10 +1,11 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.13).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.14).
 // Three TEST-only click plans: Execute, BE, Close 50%.
-// Action-only quote diagnostics. The strict gate and preview
-// rules are unchanged; diagnostics distinguish local receipt age, source
-// time age, missing/unspecified timestamps, and unavailable quote pairs.
-// Market preview uses the latest observed valid Bid/Ask pair even if its
-// freshness is unchecked. Such estimates never authorize TEST execution.
+// TEMPORARY TEST-only clock tolerance: allow a source timestamp with known kind
+// up to 1000 ms ahead of local UTC to exercise the local TEST checks.
+// The strict guard remains unchanged; do not use the test reader for
+// real execution. The root cause and actual Rithmic timing are unverified.
+// Market previews may use an aged pair, but stale/unverified quotes never
+// authorize a TEST plan. A tolerated future source time is labelled.
 // Recalculate from current lines without waiting for another quote; no
 // forced redraw from a market-data thread or delayed numeric recovery.
 // No order submission, modification or cancellation; no simulated fills.
@@ -762,6 +763,34 @@ namespace QuantowerMoneyManagement
             return true;
         }
 
+        // A temporary bound for this no-orders TEST prototype only. It is
+        // NOT a measured clock offset, latency correction, or live threshold.
+        internal const long TestFutureToleranceMs = 1000;
+
+        internal bool CanTestEstimate(long now, DateTime utcNow, out string issue,
+            out bool testClockTolerance)
+        {
+            testClockTolerance = false;
+            // Keep the ordinary strict decision and all its original issues.
+            if (CanEstimate(now, utcNow, out issue)) return true;
+            if (issue != "Waiting for fresh quotes") return false;
+
+            // Isolate only the bounded source-future case. Never tolerate a
+            // stale receipt, old source, invalid pair or unknown time kind.
+            long receiptAge = now - ReceivedAt;
+            if (receiptAge < 0 || receiptAge > AgeLimitMs ||
+                !double.IsFinite(Bid) || !double.IsFinite(Ask) || Bid <= 0 || Ask < Bid ||
+                SourceTime.Kind == DateTimeKind.Unspecified || SourceTime == DateTime.MinValue)
+                return false;
+
+            double sourceAge = (utcNow - SourceTime.ToUniversalTime()).TotalMilliseconds;
+            if (sourceAge >= 0 || sourceAge < -TestFutureToleranceMs) return false;
+
+            testClockTolerance = true;
+            issue = "";
+            return true;
+        }
+
         // Format only an issue already produced by the strict guard, on an
         // explicit TEST Execute click. The same snapshot and clocks are used;
         // these ages are NOT a measured network/exchange latency.
@@ -841,20 +870,29 @@ namespace QuantowerMoneyManagement
             }
         }
 
-        // Only this strict reader is used for Pending classification and
-        // TEST actions. The separate preview reader cannot authorize them.
+        // Preserve the strict reader. Do not route a future real-order path
+        // through either of the explicitly TEST-only readers below.
         internal bool TryRead(out double bid, out double ask, out string issue) =>
-            TryReadCore(false, out bid, out ask, out issue);
+            TryReadCore(false, out bid, out ask, out issue, out _);
 
         internal bool TryReadPreview(out double bid, out double ask, out string issue) =>
-            TryReadCore(true, out bid, out ask, out issue);
+            TryReadCore(true, out bid, out ask, out issue, out _);
 
         internal bool TryReadDiagnostic(out double bid, out double ask, out string issue) =>
-            TryReadCore(false, out bid, out ask, out issue, true);
+            TryReadCore(false, out bid, out ask, out issue, out _, true);
+
+        internal bool TryReadTest(out double bid, out double ask, out string issue,
+            out bool testClockTolerance, bool diagnostic = false) =>
+            TryReadCore(false, out bid, out ask, out issue, out testClockTolerance, diagnostic, true);
+
+        internal bool TryReadTestPreview(out double bid, out double ask, out string issue,
+            out bool testClockTolerance) =>
+            TryReadCore(true, out bid, out ask, out issue, out testClockTolerance, false, true);
 
         private bool TryReadCore(bool previewOnly, out double bid, out double ask, out string issue,
-            bool diagnostic = false)
+            out bool testClockTolerance, bool diagnostic = false, bool testOnly = false)
         {
+            testClockTolerance = false;
             bid = ask = double.NaN;
             if (symbol.Connection == null || symbol.Connection.State != ConnectionState.Connected)
             {
@@ -876,10 +914,21 @@ namespace QuantowerMoneyManagement
             }
             long now = Environment.TickCount64;
             DateTime utcNow = DateTime.UtcNow;
-            bool usable = previewOnly
-                ? snapshot.CanPreview(now, utcNow, out issue)
-                : snapshot.CanEstimate(now, utcNow, out issue);
-            // Change only the text, never the strict usability decision.
+            bool usable;
+            if (testOnly)
+            {
+                usable = snapshot.CanTestEstimate(now, utcNow, out issue, out testClockTolerance);
+                // Only the Market numeric preview may fall back to an
+                // unchecked pair; its nonempty issue prevents a TEST plan.
+                if (!usable && previewOnly) usable = snapshot.CanPreview(now, utcNow, out issue);
+            }
+            else
+            {
+                usable = previewOnly
+                    ? snapshot.CanPreview(now, utcNow, out issue)
+                    : snapshot.CanEstimate(now, utcNow, out issue);
+            }
+            // Diagnostics change only the text, never usability.
             if (diagnostic && issue.Length != 0)
                 issue = snapshot.DescribeIssue(now, utcNow, issue);
             if (!usable) return false;
@@ -1590,7 +1639,7 @@ namespace QuantowerMoneyManagement
                 }
                 testHalfIssue = TestPlanRules.HalfQuantity(testDrawScope.OpenQuantity) > 0
                     ? "" : "Need 2 contracts";
-                if (!TryReadQuote(setup.Symbol, out double bid, out double ask, out string quoteIssue) ||
+                if (!TryReadTestQuote(setup.Symbol, out double bid, out double ask, out string quoteIssue, out _) ||
                     !string.IsNullOrEmpty(quoteIssue) ||
                     !TestPlanRules.TryBreakEven(testDrawScope, tick, bid, ask, out _))
                     testBeIssue = "BE not available";
@@ -1611,8 +1660,8 @@ namespace QuantowerMoneyManagement
                 return "Symbol unchecked";
             if (setup.Pending && (pendingAwaitingQuote || !ReferenceEquals(pendingSymbol, s)))
                 return "Pending not ready";
-            if (!TryReadQuoteDiagnostic(s, out double bid, out double ask, out string issue) ||
-                !string.IsNullOrEmpty(issue))
+            if (!TryReadTestQuote(s, out double bid, out double ask, out string issue,
+                out bool testClockTolerance, true) || !string.IsNullOrEmpty(issue))
                 return string.IsNullOrEmpty(issue) ? "Quotes unchecked" : issue;
             if (!TestPlanRules.TryEntryGeometry(setup.Pending, setup.Kind, setup.Entry,
                 setup.Stop, bid, ask, out bool isLong, out decimal entry)) return "Entry not ready";
@@ -1634,7 +1683,8 @@ namespace QuantowerMoneyManagement
                     tick, tickValue, fee, slip, out _))) return "TP not ready";
             string kind = setup.Pending ? PendingEntryRules.Label(setup.Kind) :
                 (isLong ? "Buy Market" : "Sell Market");
-            return "Test: " + kind + " x" + quantity.ToString(CultureInfo.InvariantCulture);
+            return "Test: " + kind + " x" + quantity.ToString(CultureInfo.InvariantCulture) +
+                (testClockTolerance ? " | Clock skew" : "");
         }
 
         private string FreshPositionTest(TestAction action, TestSetup setup, StopCoverageProbe.Result scope)
@@ -1653,11 +1703,12 @@ namespace QuantowerMoneyManagement
                     (scope.OpenQuantity - half).ToString(CultureInfo.InvariantCulture);
             }
             if (action != TestAction.BreakEven) return "Action unchecked";
-            if (!TryReadQuote(setup.Symbol, out double bid, out double ask, out string issue) ||
-                !string.IsNullOrEmpty(issue)) return "Quotes unchecked";
+            if (!TryReadTestQuote(setup.Symbol, out double bid, out double ask, out string issue,
+                out bool testClockTolerance) || !string.IsNullOrEmpty(issue)) return "Quotes unchecked";
             if (!TestPlanRules.TryBreakEven(scope, tick, bid, ask, out decimal target) ||
                 !TickMetadata(setup.Symbol, (double)target, tick)) return "BE not available";
-            return "Test: BE " + target.ToString("0.##", CultureInfo.InvariantCulture);
+            return "Test: BE " + target.ToString("0.##", CultureInfo.InvariantCulture) +
+                (testClockTolerance ? " | Clock skew" : "");
         }
 
         private void BeginTestClick(TestAction action, ChartMouseNativeEventArgs e)
@@ -1669,12 +1720,12 @@ namespace QuantowerMoneyManagement
             if (issue.Length != 0 || !testDrawn)
             {
                 // A disabled Execute remains blocked. Only if the painted
-                // setup still matches, inspect the current strict quote on
+                // setup still matches, inspect the current TEST quote on
                 // this explicit click for a more specific explanation.
                 if (action == TestAction.Execute && testDrawn && issue == "Entry not ready" &&
                     SameSetup(testDrawSetup, CurrentTestSetup()))
                 {
-                    if (!TryReadQuoteDiagnostic(testDrawSetup.Symbol, out _, out _, out string quoteIssue) ||
+                    if (!TryReadTestQuote(testDrawSetup.Symbol, out _, out _, out string quoteIssue, out _, true) ||
                         !string.IsNullOrEmpty(quoteIssue))
                         issue = string.IsNullOrEmpty(quoteIssue) ? "Quotes unchecked" : quoteIssue;
                     else
@@ -2374,7 +2425,7 @@ namespace QuantowerMoneyManagement
                 Symbol s = Symbol;
                 if (s == null) return;
                 pendingSymbol = s;
-                if (TryReadQuote(s, out double bid, out double ask, out _))
+                if (TryReadTestQuote(s, out double bid, out double ask, out _, out _))
                     pendingKind = PendingEntryRules.Classify(entryPrice, stopPrice, bid, ask);
                 else
                     pendingAwaitingQuote = true;
@@ -2393,38 +2444,39 @@ namespace QuantowerMoneyManagement
             pendingKind = PendingEntryRules.Classify(entryPrice, stopPrice, bid, ask);
         }
 
-        private bool TryReadQuote(Symbol s, out double bid, out double ask, out string issue) =>
-            ReadQuote(s, false, out bid, out ask, out issue);
+        private bool TryReadTestQuote(Symbol s, out double bid, out double ask, out string issue,
+            out bool testClockTolerance, bool diagnostic = false) =>
+            ReadTestQuote(s, false, out bid, out ask, out issue, out testClockTolerance, diagnostic);
 
-        private bool TryReadMarketPreview(Symbol s, out double bid, out double ask, out string issue) =>
-            ReadQuote(s, true, out bid, out ask, out issue);
+        private bool TryReadTestMarketPreview(Symbol s, out double bid, out double ask, out string issue,
+            out bool testClockTolerance) =>
+            ReadTestQuote(s, true, out bid, out ask, out issue, out testClockTolerance);
 
-        private bool TryReadQuoteDiagnostic(Symbol s, out double bid, out double ask, out string issue) =>
-            ReadQuote(s, false, out bid, out ask, out issue, true);
-
-        private bool ReadQuote(Symbol s, bool previewOnly, out double bid, out double ask, out string issue,
-            bool diagnostic = false)
+        // These wrappers are part of the read-only prototype, not an order API.
+        private bool ReadTestQuote(Symbol s, bool previewOnly, out double bid, out double ask, out string issue,
+            out bool testClockTolerance, bool diagnostic = false)
         {
             ConnectQuotes(s);
             try
             {
                 if (quoteFeed != null)
                 {
-                    if (diagnostic) return quoteFeed.TryReadDiagnostic(out bid, out ask, out issue);
-                    return previewOnly
-                        ? quoteFeed.TryReadPreview(out bid, out ask, out issue)
-                        : quoteFeed.TryRead(out bid, out ask, out issue);
+                    if (previewOnly)
+                        return quoteFeed.TryReadTestPreview(out bid, out ask, out issue, out testClockTolerance);
+                    return quoteFeed.TryReadTest(out bid, out ask, out issue, out testClockTolerance, diagnostic);
                 }
             }
             catch (Exception) { /* unavailable quote, not an invalid risk input */ }
             bid = ask = double.NaN;
             issue = "Quote feed unavailable";
+            testClockTolerance = false;
             return false;
         }
 
         private string Preview(out int? quantity, out string ratioText, out string rewardStatus,
-            out string marketIssue, out bool? proposedLong)
+            out string marketIssue, out bool? proposedLong, out bool testClockTolerance)
         {
+            testClockTolerance = false;
             proposedLong = null;
             quantity = null;
             ratioText = rewardEnabled ? "—" : "Off";
@@ -2455,7 +2507,8 @@ namespace QuantowerMoneyManagement
                     // a verified numeric estimate remains useful for planning.
                     direction = stopPrice < entryPrice ? "LONG" : "SHORT";
                     entry = (decimal)entryPrice;
-                    if (TryReadQuote(s, out double bid, out double ask, out string quoteStatus))
+                    if (TryReadTestQuote(s, out double bid, out double ask, out string quoteStatus,
+                        out testClockTolerance))
                     {
                         CompletePendingQuote(s, bid, ask);
                         string geometryIssue = PendingEntryRules.Validate(pendingKind, entryPrice, stopPrice, bid, ask);
@@ -2467,8 +2520,10 @@ namespace QuantowerMoneyManagement
                 {
                     // The latest observed, structurally valid quote pair is
                     // enough for a numeric preview. Its freshness issue is
-                    // preserved and blocks Execute. No quote => no estimate.
-                    if (!TryReadMarketPreview(s, out double bid, out double ask, out string quoteStatus))
+                    // preserved and blocks Execute except for the explicit
+                    // bounded TEST-only clock tolerance. No quote => no estimate.
+                    if (!TryReadTestMarketPreview(s, out double bid, out double ask, out string quoteStatus,
+                        out testClockTolerance))
                     {
                         marketIssue = quoteStatus;
                         return quoteStatus;
@@ -2544,9 +2599,11 @@ namespace QuantowerMoneyManagement
                     !cachedSizeValid ? "Risk inputs invalid" : null;
                 if (riskStatus != null)
                 {
-                    if (!pendingMode && quoteIssue.Length != 0 &&
-                        rewardEnabled && cachedRatio.HasValue && rewardStatus.Length == 0)
-                        rewardStatus = "Last quote | Estimate only";
+                    if (!pendingMode && rewardEnabled && cachedRatio.HasValue && rewardStatus.Length == 0)
+                    {
+                        if (quoteIssue.Length != 0) rewardStatus = "Last quote | Estimate only";
+                        else if (testClockTolerance) rewardStatus = "TEST only | Clock skew";
+                    }
                     return riskStatus;
                 }
                 quantity = cachedQty;
@@ -2561,6 +2618,7 @@ namespace QuantowerMoneyManagement
                 ratioText = rewardEnabled ? "—" : "Off";
                 rewardStatus = "";
                 marketIssue = null;
+                testClockTolerance = false;
                 return "Data unavailable";
             }
         }
@@ -2835,7 +2893,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.13", font, text,
+                DrawCell(g, "MM v0.4.14", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -2862,7 +2920,7 @@ namespace QuantowerMoneyManagement
                     displayKeySet = true;
                 }
                 string status = Preview(out int? quantity, out string rr, out string rewardStatus,
-                    out string marketIssue, out bool? proposedLong);
+                    out string marketIssue, out bool? proposedLong, out bool testClockTolerance);
                 long now = Environment.TickCount64;
                 bool rawEntryReady = quantity.GetValueOrDefault() > 0 && proposedLong.HasValue &&
                     string.IsNullOrEmpty(marketIssue) && string.IsNullOrEmpty(rewardStatus);
@@ -2871,7 +2929,9 @@ namespace QuantowerMoneyManagement
                 // numeric estimate. Keep that label through the existing
                 // status-only recovery hold, not a hold on the actual quantity.
                 bool usableEstimate = quantity.HasValue || (rewardEnabled && rr != "—" && rr != "Off");
-                if (!pendingMode && usableEstimate && marketIssue != null &&
+                if (testClockTolerance && rawEntryReady)
+                    status = "TEST only | Clock skew";
+                else if (!pendingMode && usableEstimate && marketIssue != null &&
                     (marketIssue.Length != 0 || status == "Market not ready"))
                     status = "Last quote | Estimate only";
                 // Reuse the existing spare status row in % mode only. Keep
