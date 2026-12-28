@@ -1,5 +1,6 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.10).
-// No order submission, modification or cancellation.
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.11).
+// Three TEST-only click plans: Execute, BE, Close 50%.
+// No order submission, modification or cancellation; no simulated fills.
 // Estimates for ONE new Market or Pending (Limit or Stop) entry only. No order authorization.
 // Account/SL diagnostics are read-only. No Balance-to-Equity conversion;
 // percent sizing remains disabled. SL coverage uses a throttled SDK-cache
@@ -269,11 +270,26 @@ namespace QuantowerMoneyManagement
             internal readonly string Warning;
             internal readonly bool? PositionLong;
             internal readonly double StopPrice;
-            internal Result(string warning, bool? positionLong = null, double stopPrice = double.NaN)
+            // Extra read-only fields for tentative click plans. An empty action
+            // issue never certifies authoritative broker state.
+            internal readonly string ActionIssue, PositionId, StopId, TargetId;
+            internal readonly int OpenQuantity;
+            internal readonly double OpenPrice, TargetPrice;
+            internal Result(string warning, bool? positionLong = null, double stopPrice = double.NaN,
+                string actionIssue = "State unchecked", string positionId = null, int openQuantity = 0,
+                double openPrice = double.NaN, string stopId = null, string targetId = null,
+                double targetPrice = double.NaN)
             {
                 Warning = warning;
                 PositionLong = positionLong;
                 StopPrice = stopPrice;
+                ActionIssue = actionIssue;
+                PositionId = positionId;
+                OpenQuantity = openQuantity;
+                OpenPrice = openPrice;
+                StopId = stopId;
+                TargetId = targetId;
+                TargetPrice = targetPrice;
             }
         }
 
@@ -327,8 +343,8 @@ namespace QuantowerMoneyManagement
             !string.IsNullOrEmpty(account.ConnectionId) && !string.IsNullOrEmpty(symbol.Id) &&
             !string.IsNullOrEmpty(symbol.ConnectionId);
 
-        // Executed on a throttled chart repaint only. No history, requests,
-        // new timers, order mutations, logs or trading callbacks.
+        // Cache-only scan: throttled on repaint, freshly repeated on an
+        // explicit TEST click. No new timer, network request or order mutation.
         internal static Result Capture(Account selected, Symbol symbol)
         {
             try
@@ -362,7 +378,26 @@ namespace QuantowerMoneyManagement
                 }
                 // Empty cache is not proof of a flat account. This is only
                 // a read-only preview; never use it to authorize an entry.
-                if (position == null) return new Result(NoPosition);
+                if (position == null)
+                {
+                    // In a flat-looking cache, exclude ambiguous working orders
+                    // before producing even a local test entry plan.
+                    var flatOrders = Core.Instance.Orders;
+                    if (flatOrders == null || flatOrders.Length > 2048)
+                        return new Result(NoPosition, null, double.NaN, "Orders unchecked");
+                    foreach (Order flatOrder in flatOrders)
+                    {
+                        if (flatOrder == null) return new Result(NoPosition, null, double.NaN, "Orders unchecked");
+                        if (!string.Equals(flatOrder.ConnectionId, conn, StringComparison.Ordinal)) continue;
+                        if (!UsableIdentity(flatOrder.Account, flatOrder.Symbol))
+                            return new Result(NoPosition, null, double.NaN, "Orders unchecked");
+                        if (SameIdentity(id, conn, symbolId, flatOrder.Account, flatOrder.Symbol))
+                            return new Result(NoPosition, null, double.NaN, "Working orders present");
+                    }
+                    if (symbol.Connection == null || symbol.Connection.State != ConnectionState.Connected)
+                        return new Result(Unknown);
+                    return new Result(NoPosition, null, double.NaN, "");
+                }
                 if (string.IsNullOrEmpty(position.Id) ||
                     !WholePositive(position.Quantity)) return new Result(QuantityUnknown);
                 if (position.Side != Side.Buy && position.Side != Side.Sell) return new Result(Unknown);
@@ -383,11 +418,26 @@ namespace QuantowerMoneyManagement
                 double stop = linked.TriggerPrice;
                 if (!SamePrice(stop, stop)) return new Result(Unknown, isLong);
 
+                // Initial action test supports a single shared stop and at
+                // most one fully linked TP. Do not silently include unrelated
+                // working orders or assume that a connector resizes brackets.
+                double openPrice = position.OpenPrice;
+                Order target = position.TakeProfit;
+                string targetId = target?.Id;
+                double targetPrice = target?.Price ?? double.NaN;
                 var orders = Core.Instance.Orders;
                 if (orders == null || orders.Length > 2048) return new Result(Unknown, isLong);
                 var seen = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
                 bool primaryFound = false;
                 double covered = 0;
+                string actionIssue = SamePrice(openPrice, openPrice) ? "" : "Entry price unchecked";
+                if (target != null && (string.IsNullOrEmpty(targetId) ||
+                    !SameIdentity(id, conn, symbolId, target.Account, target.Symbol) ||
+                    !string.Equals(target.ConnectionId, conn, StringComparison.Ordinal) ||
+                    !SamePrice(targetPrice, targetPrice)))
+                    actionIssue = "TP unchecked";
+                bool targetFound = false;
+                int stopCount = 0;
                 foreach (Order order in orders)
                 {
                     if (order == null) return new Result(Unknown, isLong);
@@ -398,6 +448,21 @@ namespace QuantowerMoneyManagement
                     bool primary = string.Equals(order.Id, linkedId, StringComparison.Ordinal);
                     bool byPosition = string.Equals(order.PositionId, positionId, StringComparison.Ordinal);
                     bool stopType = string.Equals(order.OrderTypeId, OrderType.Stop, StringComparison.Ordinal);
+                    bool isTarget = !string.IsNullOrEmpty(targetId) &&
+                        string.Equals(order.Id, targetId, StringComparison.Ordinal);
+                    if (isTarget)
+                    {
+                        if (targetFound || primary ||
+                            !string.Equals(order.OrderTypeId, OrderType.Limit, StringComparison.Ordinal) ||
+                            (!string.IsNullOrEmpty(order.PositionId) && !byPosition) ||
+                            !OpenCandidate(order.Status.ToString()) ||
+                            order.Side != (isLong ? Side.Sell : Side.Buy) ||
+                            order.RemainingQuantity != open || !SamePrice(order.Price, targetPrice))
+                            actionIssue = "TP unchecked";
+                        targetFound = true;
+                    }
+                    else if (!primary && !(byPosition && stopType))
+                        actionIssue = "Other orders present";
                     if (!primary && !byPosition)
                     {
                         // An opposite, unlinked stop may be an independent
@@ -424,6 +489,7 @@ namespace QuantowerMoneyManagement
                     double remaining = order.RemainingQuantity;
                     if (!WholePositive(remaining)) return new Result(QuantityUnknown, isLong);
                     covered += remaining;
+                    stopCount++;
                     if (primary) primaryFound = true;
                 }
                 if (!primaryFound) return new Result(StateUnknown, isLong);
@@ -436,7 +502,17 @@ namespace QuantowerMoneyManagement
                     !SamePrice(position.StopLoss?.TriggerPrice ?? double.NaN, stop))
                     return new Result(Unknown, isLong);
 
-                return new Result(QuantityWarning(open, covered), isLong, stop);
+                // Keep the existing coverage result independent; only action
+                // planning requires the extra, more restrictive snapshot.
+                if (stopCount != 1) actionIssue = "Multiple SL orders";
+                if (target != null && !targetFound) actionIssue = "TP unchecked";
+                if ((SamePrice(openPrice, openPrice) && !SamePrice(position.OpenPrice, openPrice)) ||
+                    !string.Equals(position.TakeProfit?.Id, targetId, StringComparison.Ordinal) ||
+                    (target != null && SamePrice(targetPrice, targetPrice) &&
+                        !SamePrice(position.TakeProfit?.Price ?? double.NaN, targetPrice)))
+                    actionIssue = "Position changed";
+                return new Result(QuantityWarning(open, covered), isLong, stop, actionIssue,
+                    positionId, (int)open, openPrice, linkedId, targetId, targetPrice);
             }
             catch (Exception) { return new Result(Unknown); }
         }
@@ -511,6 +587,122 @@ namespace QuantowerMoneyManagement
                 default:
                     return "Move Entry or SL";
             }
+        }
+    }
+
+    // Pure, local TEST rules. Nothing returned here is an order request or
+    // broker acknowledgement. A real execution adapter is deliberately absent.
+    internal enum TestAction { None, Execute, BreakEven, CloseHalf }
+
+    internal static class TestPlanRules
+    {
+        internal const long RepeatGuardMs = 750;
+
+        internal static string ScopeIssue(StopCoverageProbe.Result state)
+        {
+            if (!string.IsNullOrEmpty(state.Warning)) return state.Warning;
+            // A default/unread struct is not a valid empty scope.
+            return state.ActionIssue ?? "State unchecked";
+        }
+
+        internal static bool SameScope(StopCoverageProbe.Result a, StopCoverageProbe.Result b)
+        {
+            return ScopeIssue(a).Length == 0 && ScopeIssue(b).Length == 0 &&
+                a.PositionLong == b.PositionLong && a.OpenQuantity == b.OpenQuantity &&
+                string.Equals(a.PositionId, b.PositionId, StringComparison.Ordinal) &&
+                string.Equals(a.StopId, b.StopId, StringComparison.Ordinal) &&
+                string.Equals(a.TargetId, b.TargetId, StringComparison.Ordinal) &&
+                a.OpenPrice.Equals(b.OpenPrice) && a.StopPrice.Equals(b.StopPrice) &&
+                a.TargetPrice.Equals(b.TargetPrice);
+        }
+
+        internal static string EntryScope(StopCoverageProbe.Result state, bool isLong, double stop)
+        {
+            string issue = ScopeIssue(state);
+            if (issue.Length != 0) return issue;
+            if (state.PositionLong.HasValue)
+            {
+                if (state.PositionLong.Value != isLong) return "Opposite position";
+                if (!StopCoverageProbe.SamePrice(state.StopPrice, stop)) return "SL differs from live";
+            }
+            return "";
+        }
+
+        internal static bool CanRepeat(bool hasAccepted, long last, long now) =>
+            !hasAccepted || (now >= last && now - last >= RepeatGuardMs);
+
+        internal static bool TickAligned(double price, decimal tick)
+        {
+            if (!double.IsFinite(price) || price <= 0 || tick <= 0) return false;
+            try { return (decimal)price % tick == 0m; }
+            catch (OverflowException) { return false; }
+        }
+
+        internal static bool TryEntryGeometry(bool pending, PendingEntryKind kind,
+            double plannedEntry, double stop, double bid, double ask,
+            out bool isLong, out decimal entry)
+        {
+            isLong = false;
+            entry = 0m;
+            if (!double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid ||
+                !double.IsFinite(stop) || stop <= 0) return false;
+            try
+            {
+                if (pending)
+                {
+                    if (PendingEntryRules.Validate(kind, plannedEntry, stop, bid, ask).Length != 0)
+                        return false;
+                    isLong = PendingEntryRules.IsLong(kind);
+                    entry = (decimal)plannedEntry;
+                }
+                else if (stop < bid)
+                {
+                    isLong = true;
+                    entry = (decimal)ask;
+                }
+                else if (stop > ask)
+                {
+                    entry = (decimal)bid;
+                }
+                else return false;
+                return entry > 0m;
+            }
+            catch (OverflowException) { return false; }
+        }
+
+        // Futures lots remain whole: floor(50% of the CURRENT open quantity).
+        // One contract can never be closed through this button.
+        internal static int HalfQuantity(int openQuantity) =>
+            openQuantity >= 2 ? openQuantity / 2 : 0;
+
+        internal static bool TryBreakEven(StopCoverageProbe.Result state, decimal tick,
+            double bid, double ask, out decimal target)
+        {
+            target = 0m;
+            if (ScopeIssue(state).Length != 0 || !state.PositionLong.HasValue ||
+                state.OpenQuantity < 1 || tick <= 0 ||
+                !double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid ||
+                !TickAligned(state.StopPrice, tick) || !double.IsFinite(state.OpenPrice) ||
+                state.OpenPrice <= 0) return false;
+            try
+            {
+                bool isLong = state.PositionLong.Value;
+                decimal average = (decimal)state.OpenPrice;
+                // An average fill can lie between ticks. Round in the protective
+                // direction, never beyond the valid market/TP boundary.
+                decimal next = (isLong ? decimal.Ceiling(average / tick) :
+                    decimal.Floor(average / tick)) * tick;
+                if (next <= 0m) return false;
+                if (isLong ? next <= (decimal)state.StopPrice || next >= (decimal)bid :
+                    next >= (decimal)state.StopPrice || next <= (decimal)ask) return false;
+                if (!string.IsNullOrEmpty(state.TargetId) &&
+                    (!TickAligned(state.TargetPrice, tick) ||
+                    (isLong ? next >= (decimal)state.TargetPrice : next <= (decimal)state.TargetPrice)))
+                    return false;
+                target = next;
+                return true;
+            }
+            catch (OverflowException) { return false; }
         }
     }
 
@@ -1267,6 +1459,281 @@ namespace QuantowerMoneyManagement
             return StopCoverageProbe.PreviewWarning(coverageResult, proposedLong, stopPrice);
         }
 
+        // TEST-only actions use the existing bounded coverage scan. The
+        // painted state is a hint, never a permission to issue an order.
+        private readonly record struct TestSetup(Account Account, Symbol Symbol, bool Pending,
+            PendingEntryKind Kind, bool Percent, decimal? Budget, double Stop, double Entry,
+            bool Reward, double Target, string MicroFee, string MiniFee, string Slip);
+
+        private Rectangle executeButton, breakEvenButton, closeHalfButton;
+        private TestSetup testDrawSetup, testPressSetup;
+        private bool testDrawn, testHasAccepted;
+        private long testAcceptedAt;
+        private TestAction testPressed;
+        private Rectangle testPressBounds;
+        private StopCoverageProbe.Result testDrawScope, testPressScope;
+        private bool? testDrawLong, testPressLong;
+        private string testExecuteIssue = "State unchecked", testBeIssue = "State unchecked",
+            testHalfIssue = "State unchecked", testFeedback = "";
+
+        private TestSetup CurrentTestSetup() => new TestSetup(ReadOnlyAccount, Symbol, pendingMode,
+            pendingKind, percentMode, riskBudget, stopPrice, entryPrice, rewardEnabled, rewardPrice,
+            TradeifyMicroCommission, TradeifyMiniCommission, SlippageTicks);
+
+        private static bool SameSetup(TestSetup a, TestSetup b) =>
+            ReferenceEquals(a.Account, b.Account) && ReferenceEquals(a.Symbol, b.Symbol) && a.Equals(b);
+
+        private void ResetTestActions()
+        {
+            testDrawn = testHasAccepted = false;
+            testAcceptedAt = 0;
+            testPressed = TestAction.None;
+            testPressBounds = Rectangle.Empty;
+            testDrawSetup = testPressSetup = default;
+            testDrawScope = testPressScope = default;
+            testDrawLong = testPressLong = null;
+            testFeedback = "";
+            ClearTestHitTargets();
+        }
+
+        private void ClearTestHitTargets()
+        {
+            executeButton = breakEvenButton = closeHalfButton = Rectangle.Empty;
+            testExecuteIssue = testBeIssue = testHalfIssue = "State unchecked";
+        }
+
+        private Rectangle TestBounds(TestAction action) => action switch
+        {
+            TestAction.Execute => executeButton,
+            TestAction.BreakEven => breakEvenButton,
+            TestAction.CloseHalf => closeHalfButton,
+            _ => Rectangle.Empty
+        };
+
+        private string TestIssue(TestAction action) => action switch
+        {
+            TestAction.Execute => testExecuteIssue,
+            TestAction.BreakEven => testBeIssue,
+            TestAction.CloseHalf => testHalfIssue,
+            _ => "State unchecked"
+        };
+
+        private static bool DollarAccount(Account account)
+        {
+            try
+            {
+                return account != null && string.Equals(account.AccountCurrency?.IsoCode,
+                    "USD", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static bool TickMetadata(Symbol s, double price, decimal tick)
+        {
+            if (!TestPlanRules.TickAligned(price, tick)) return false;
+            double actual = s.GetTickSize(price);
+            return double.IsFinite(actual) && Math.Abs(actual - (double)tick) <= 0.0000001;
+        }
+
+        // Raw preview hints are collected BEFORE any quote-status smoothing or
+        // held market display. Account and stop details are captured at most once
+        // per existing coverage interval, not once per tick.
+        private void UpdateTestButtons(bool rawEntryReady, bool? proposedLong, long now)
+        {
+            TestSetup setup = CurrentTestSetup();
+            if (testDrawn && (!SameSetup(setup, testDrawSetup) ||
+                (testFeedback.StartsWith("Test: ", StringComparison.Ordinal) &&
+                    !TestPlanRules.SameScope(testDrawScope, coverageResult)))) testFeedback = "";
+            testDrawSetup = setup;
+            testDrawn = true;
+            testDrawLong = proposedLong;
+            testDrawScope = coverageResult;
+            string common = "";
+            try
+            {
+                if (riskDialog != null || drag != DragTarget.None) common = "Finish editing";
+                else if (setup.Account == null) common = "Select account";
+                else if (!coverageRead || !ReferenceEquals(coverageAccount, setup.Account) ||
+                    !ReferenceEquals(coverageSymbol, setup.Symbol) || now < coverageReadAt ||
+                    now - coverageReadAt >= CoverageSampleMs) common = "State unchecked";
+                else common = TestPlanRules.ScopeIssue(testDrawScope);
+                decimal tick = 0m;
+                if (common.Length == 0 && !TryContract(setup.Symbol, out tick, out _, out _))
+                    common = "Symbol unchecked";
+                testExecuteIssue = testBeIssue = testHalfIssue = common;
+                if (common.Length != 0) return;
+
+                if (!rawEntryReady || !proposedLong.HasValue) testExecuteIssue = "Entry not ready";
+                else if (!DollarAccount(setup.Account)) testExecuteIssue = "USD account unchecked";
+                else if (!TestPlanRules.TickAligned(setup.Stop, tick) ||
+                    (setup.Pending && !TestPlanRules.TickAligned(setup.Entry, tick)) ||
+                    (setup.Reward && !TestPlanRules.TickAligned(setup.Target, tick)))
+                    testExecuteIssue = "Tick size unchecked";
+                else testExecuteIssue = TestPlanRules.EntryScope(testDrawScope, proposedLong.Value, setup.Stop);
+                if (!testDrawScope.PositionLong.HasValue)
+                {
+                    testBeIssue = testHalfIssue = "No open position";
+                    return;
+                }
+                if (!TestPlanRules.TickAligned(testDrawScope.StopPrice, tick) ||
+                    (!string.IsNullOrEmpty(testDrawScope.TargetId) &&
+                        !TestPlanRules.TickAligned(testDrawScope.TargetPrice, tick)))
+                {
+                    testBeIssue = testHalfIssue = "Live SL/TP unchecked";
+                    return;
+                }
+                testHalfIssue = TestPlanRules.HalfQuantity(testDrawScope.OpenQuantity) > 0
+                    ? "" : "Need 2 contracts";
+                if (!TryReadQuote(setup.Symbol, out double bid, out double ask, out string quoteIssue) ||
+                    !string.IsNullOrEmpty(quoteIssue) ||
+                    !TestPlanRules.TryBreakEven(testDrawScope, tick, bid, ask, out _))
+                    testBeIssue = "BE not available";
+            }
+            catch (Exception) { testExecuteIssue = testBeIssue = testHalfIssue = "State unchecked"; }
+        }
+
+        // Re-evaluate the exact trade inputs rather than using cachedQty,
+        // UI text or marketDisplay. Percent stays blocked until real Equity
+        // is independently verified. The current build never submits a plan.
+        private string FreshEntryTest(TestSetup setup, StopCoverageProbe.Result scope, bool? expectedLong)
+        {
+            Symbol s = setup.Symbol;
+            if (!DollarAccount(setup.Account)) return "USD account unchecked";
+            if (setup.Percent || !setup.Budget.HasValue || setup.Budget.Value <= 0m)
+                return "Risk unchecked";
+            if (!TryContract(s, out decimal tick, out decimal tickValue, out bool micro))
+                return "Symbol unchecked";
+            if (setup.Pending && (pendingAwaitingQuote || !ReferenceEquals(pendingSymbol, s)))
+                return "Pending not ready";
+            if (!TryReadQuote(s, out double bid, out double ask, out string issue) ||
+                !string.IsNullOrEmpty(issue)) return "Quotes unchecked";
+            if (!TestPlanRules.TryEntryGeometry(setup.Pending, setup.Kind, setup.Entry,
+                setup.Stop, bid, ask, out bool isLong, out decimal entry)) return "Entry not ready";
+            if (!expectedLong.HasValue || isLong != expectedLong.Value) return "Direction changed";
+            string scopeIssue = TestPlanRules.EntryScope(scope, isLong, setup.Stop);
+            if (scopeIssue.Length != 0) return scopeIssue;
+            if (!TickMetadata(s, (double)entry, tick) || !TickMetadata(s, setup.Stop, tick))
+                return "Tick size unchecked";
+            double cost = s.GetTickCost((double)entry);
+            if (!double.IsFinite(cost) || Math.Abs(cost - (double)tickValue) > 0.0000001)
+                return "Tick value unchecked";
+            if (!ReadNumber(micro ? setup.MicroFee : setup.MiniFee, out decimal fee) || fee < 0 ||
+                !ReadNumber(setup.Slip, out decimal slip) || slip < 0)
+                return "Costs unchecked";
+            if (!RiskEngine.TrySize(setup.Budget.Value, entry, (decimal)setup.Stop, tick, tickValue,
+                fee, slip, out int quantity, out _) || quantity < 1) return "No valid quantity";
+            if (setup.Reward && (!TickMetadata(s, setup.Target, tick) ||
+                !RiskEngine.TryRatio(entry, (decimal)setup.Stop, (decimal)setup.Target,
+                    tick, tickValue, fee, slip, out _))) return "TP not ready";
+            string kind = setup.Pending ? PendingEntryRules.Label(setup.Kind) :
+                (isLong ? "Buy Market" : "Sell Market");
+            return "Test: " + kind + " x" + quantity.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private string FreshPositionTest(TestAction action, TestSetup setup, StopCoverageProbe.Result scope)
+        {
+            if (!scope.PositionLong.HasValue || scope.OpenQuantity <= 0) return "No open position";
+            if (!TryContract(setup.Symbol, out decimal tick, out _, out _)) return "Symbol unchecked";
+            if (!TickMetadata(setup.Symbol, scope.StopPrice, tick) ||
+                (!string.IsNullOrEmpty(scope.TargetId) && !TickMetadata(setup.Symbol, scope.TargetPrice, tick)))
+                return "Live SL/TP unchecked";
+            if (action == TestAction.CloseHalf)
+            {
+                int half = TestPlanRules.HalfQuantity(scope.OpenQuantity);
+                if (half < 1) return "Need 2 contracts";
+                // Preview only: never resize SL/TP or change the position.
+                return "Test: Close " + half.ToString(CultureInfo.InvariantCulture) + " / keep " +
+                    (scope.OpenQuantity - half).ToString(CultureInfo.InvariantCulture);
+            }
+            if (action != TestAction.BreakEven) return "Action unchecked";
+            if (!TryReadQuote(setup.Symbol, out double bid, out double ask, out string issue) ||
+                !string.IsNullOrEmpty(issue)) return "Quotes unchecked";
+            if (!TestPlanRules.TryBreakEven(scope, tick, bid, ask, out decimal target) ||
+                !TickMetadata(setup.Symbol, (double)target, tick)) return "BE not available";
+            return "Test: BE " + target.ToString("0.##", CultureInfo.InvariantCulture);
+        }
+
+        private void BeginTestClick(TestAction action, ChartMouseNativeEventArgs e)
+        {
+            e.Handled = true;
+            e.NeedRedraw = true;
+            if (testPressed != TestAction.None) return;
+            string issue = TestIssue(action);
+            if (issue.Length != 0 || !testDrawn)
+            {
+                testFeedback = "Test blocked: " + issue;
+                return;
+            }
+            if (!SameSetup(testDrawSetup, CurrentTestSetup()))
+            {
+                testFeedback = "Test blocked: Setup changed";
+                return;
+            }
+            if (!TestPlanRules.CanRepeat(testHasAccepted, testAcceptedAt, Environment.TickCount64))
+            {
+                testFeedback = "Test blocked: Repeat click";
+                return;
+            }
+            testPressed = action;
+            testPressBounds = TestBounds(action);
+            testPressSetup = testDrawSetup;
+            testPressScope = testDrawScope;
+            testPressLong = testDrawLong;
+            e.NeedMouseCapture = true;
+        }
+
+        private void FinishTestClick(ChartMouseNativeEventArgs e, bool release)
+        {
+            TestAction action = testPressed;
+            testPressed = TestAction.None; // consume before any validation
+            e.Handled = true;
+            e.NeedMouseCapture = false;
+            e.NeedRedraw = true;
+            if (!release || e.Window == null || !e.Window.IsMainWindow || panelCollapsed ||
+                e.Button != NativeMouseButtons.Left ||
+                !testPressBounds.Contains(e.Location) || TestBounds(action) != testPressBounds)
+            {
+                testFeedback = "Test cancelled";
+                return;
+            }
+            try
+            {
+                TestSetup current = CurrentTestSetup();
+                if (riskDialog != null || drag != DragTarget.None || !SameSetup(testPressSetup, current))
+                {
+                    testFeedback = "Test blocked: Setup changed";
+                    return;
+                }
+                long now = Environment.TickCount64;
+                if (!TestPlanRules.CanRepeat(testHasAccepted, testAcceptedAt, now))
+                {
+                    testFeedback = "Test blocked: Repeat click";
+                    return;
+                }
+                // IMPORTANT: fresh local SDK-cache read on explicit release.
+                // The throttled coverage result is not used as authorization.
+                var scope = StopCoverageProbe.Capture(current.Account, current.Symbol);
+                string issue = TestPlanRules.ScopeIssue(scope);
+                if (issue.Length != 0) { testFeedback = "Test blocked: " + issue; return; }
+                if (!TestPlanRules.SameScope(testPressScope, scope))
+                {
+                    testFeedback = "Test blocked: Position changed";
+                    return;
+                }
+                string result = action == TestAction.Execute
+                    ? FreshEntryTest(current, scope, testPressLong)
+                    : FreshPositionTest(action, current, scope);
+                if (result.StartsWith("Test: ", StringComparison.Ordinal))
+                {
+                    testHasAccepted = true;
+                    testAcceptedAt = Environment.TickCount64;
+                    testFeedback = result;
+                }
+                else testFeedback = "Test blocked: " + result;
+            }
+            catch (Exception) { testFeedback = "Test blocked: Data unavailable"; }
+        }
+
         private Symbol quoteSymbol;
         private QuoteFeed quoteFeed;
         private readonly MarketEstimateDisplay marketDisplay = new MarketEstimateDisplay();
@@ -1333,7 +1800,7 @@ namespace QuantowerMoneyManagement
         public QuantowerMoneyManagement() : base()
         {
             Name = "Quantower Money Management";
-            Description = "Read-only SL and Market/Pending entry size preview. No trading.";
+            Description = "Read-only risk preview and local TEST action plans. No trading.";
             SeparateWindow = false;
             OnBackGround = false;
             AllowFitAuto = false;
@@ -1384,6 +1851,7 @@ namespace QuantowerMoneyManagement
             probedSymbol = null;
             accountProbeStatus = AccountProbe.NotChecked;
             ResetCoverage();
+            ResetTestActions();
             panelPositionSet = false;
             panelCollapsed = false;
             panelOffset = Point.Empty;
@@ -1458,6 +1926,7 @@ namespace QuantowerMoneyManagement
             button = rewardButton = handle = entryHandle = rewardHandle = Rectangle.Empty;
             panel = panelHeader = collapseButton = chartBounds = Rectangle.Empty;
             usdButton = percentButton = riskButton = marketButton = pendingButton = Rectangle.Empty;
+            ClearTestHitTargets();
         }
 
         // All subscription changes occur under ui.
@@ -1528,7 +1997,18 @@ namespace QuantowerMoneyManagement
                     return;
                 }
 
-                if (collapseButton.Contains(point))
+                if (testPressed != TestAction.None)
+                {
+                    e.Handled = true;
+                    return;
+                }
+                if (executeButton.Contains(point) || breakEvenButton.Contains(point) || closeHalfButton.Contains(point))
+                {
+                    TestAction action = executeButton.Contains(point) ? TestAction.Execute :
+                        breakEvenButton.Contains(point) ? TestAction.BreakEven : TestAction.CloseHalf;
+                    BeginTestClick(action, e);
+                }
+                else if (collapseButton.Contains(point))
                 {
                     // Preserve the on-screen anchor; the next paint clamps the
                     // expanded panel upwards if it was dragged near the bottom.
@@ -1539,6 +2019,8 @@ namespace QuantowerMoneyManagement
                     // Do not change any line prices, risk inputs or modes.
                     button = rewardButton = usdButton = percentButton = riskButton =
                         marketButton = pendingButton = Rectangle.Empty;
+                    ClearTestHitTargets();
+                    testFeedback = "";
                     if (drag != DragTarget.None)
                     {
                         drag = DragTarget.None;
@@ -1677,6 +2159,17 @@ namespace QuantowerMoneyManagement
                     refreshRequested = false;
                     e.NeedRedraw = true;
                 }
+                if (testPressed != TestAction.None)
+                {
+                    if (e.Window == null || !e.Window.IsMainWindow || !testPressBounds.Contains(e.Location))
+                        FinishTestClick(e, false);
+                    else
+                    {
+                        e.Handled = true;
+                        e.NeedMouseCapture = true;
+                    }
+                    return;
+                }
                 if (drag == DragTarget.None || e.Window == null || !e.Window.IsMainWindow) return;
 
                 if (drag == DragTarget.Panel)
@@ -1730,8 +2223,31 @@ namespace QuantowerMoneyManagement
             }
         }
 
-        private void MouseUp(object sender, ChartMouseNativeEventArgs e) => EndDrag(e);
-        private void MouseLeave(object sender, ChartMouseNativeEventArgs e) => EndDrag(e);
+        private void MouseUp(object sender, ChartMouseNativeEventArgs e)
+        {
+            lock (ui)
+            {
+                if (testPressed != TestAction.None && ReferenceEquals(e.Chart, chart))
+                {
+                    FinishTestClick(e, active);
+                    return;
+                }
+            }
+            EndDrag(e);
+        }
+
+        private void MouseLeave(object sender, ChartMouseNativeEventArgs e)
+        {
+            lock (ui)
+            {
+                if (testPressed != TestAction.None && ReferenceEquals(e.Chart, chart))
+                {
+                    FinishTestClick(e, false);
+                    return;
+                }
+            }
+            EndDrag(e);
+        }
 
         private void EndDrag(ChartMouseNativeEventArgs e)
         {
@@ -2124,7 +2640,7 @@ namespace QuantowerMoneyManagement
         private sealed class RenderResources : IDisposable
         {
             internal readonly (int panel, int text, int selection, int border, int stop, int entry, int reward, float scale) Key;
-            internal readonly SolidBrush Background, Text, Selected;
+            internal readonly SolidBrush Background, Text, Selected, DisabledText;
             internal readonly Pen Border, Stop, Entry, Reward;
             internal readonly Font Font, Small;
             internal readonly TextLayout Layout;
@@ -2137,6 +2653,8 @@ namespace QuantowerMoneyManagement
                 Background = new SolidBrush(panel);
                 Text = new SolidBrush(text);
                 Selected = new SolidBrush(selection);
+                Color muted = Blend(panel, text, 0.65);
+                DisabledText = new SolidBrush(Contrast(muted, panel) >= 4.5 ? muted : text);
                 Border = new Pen(border, Math.Max(1f, scale));
                 Stop = new Pen(stop, 1.5f * scale);
                 Entry = new Pen(entry, 1.5f * scale) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash };
@@ -2150,7 +2668,7 @@ namespace QuantowerMoneyManagement
             {
                 Layout.Dispose(); Font.Dispose(); Small.Dispose();
                 Border.Dispose(); Stop.Dispose(); Entry.Dispose(); Reward.Dispose();
-                Background.Dispose(); Text.Dispose(); Selected.Dispose();
+                Background.Dispose(); Text.Dispose(); Selected.Dispose(); DisabledText.Dispose();
             }
         }
 
@@ -2217,7 +2735,7 @@ namespace QuantowerMoneyManagement
 
                 Graphics g = args.Graphics;
                 float requestedScale = Math.Clamp(g.DpiX / 96f, 1f, 2f);
-                layoutScale = Math.Min(requestedScale, Math.Min(r.Width / 430f, r.Height / 290f));
+                layoutScale = Math.Min(requestedScale, Math.Min(r.Width / 430f, r.Height / (panelCollapsed ? 290f : 378f)));
                 chartBounds = r;
                 refreshRequested = false;
                 RenderResources res = GetRenderResources();
@@ -2229,7 +2747,7 @@ namespace QuantowerMoneyManagement
                 var small = res.Small;
                 var layout = res.Layout;
 
-                int w = U(258), h = U(panelCollapsed ? 36 : 272);
+                int w = U(258), h = U(panelCollapsed ? 36 : 362);
                 Point pos = ClampPanelOffset(r, w, h,
                     panelPositionSet ? panelOffset.X : r.Width - U(160) - w,
                     panelPositionSet ? panelOffset.Y : U(35));
@@ -2250,6 +2768,12 @@ namespace QuantowerMoneyManagement
                     usdButton = new Rectangle(valueX, y + U(69), half, U(26));
                     percentButton = new Rectangle(valueX + half + U(4), y + U(69), valueW - half - U(4), U(26));
                     riskButton = new Rectangle(valueX, y + U(100), valueW, U(28));
+                    int actionWidth = w - U(14);
+                    int actionHalf = (actionWidth - U(6)) / 2;
+                    executeButton = new Rectangle(x + U(7), y + U(274), actionWidth, U(28));
+                    breakEvenButton = new Rectangle(x + U(7), y + U(309), actionHalf, U(28));
+                    closeHalfButton = new Rectangle(breakEvenButton.Right + U(6), y + U(309),
+                        actionWidth - actionHalf - U(6), U(28));
                 }
                 panelHeader = new Rectangle(x + U(5), y + U(3), headerLimit - x - U(9), U(30));
                 // No stale overlay after the chart is resized, moved or re-laid out.
@@ -2273,7 +2797,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.10", font, text,
+                DrawCell(g, "MM v0.4.11", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
@@ -2303,6 +2827,8 @@ namespace QuantowerMoneyManagement
                 string status = Preview(out int? quantity, out string rr, out string rewardStatus,
                     out string marketIssue, out bool marketQuoteUnavailable, out bool? proposedLong);
                 long now = Environment.TickCount64;
+                bool rawEntryReady = quantity.GetValueOrDefault() > 0 && proposedLong.HasValue &&
+                    string.IsNullOrEmpty(marketIssue) && string.IsNullOrEmpty(rewardStatus);
                 status = quoteDisplay.Update(status, marketIssue, pendingMode, now);
                 // No cached estimate crosses a symbol, mode, SL, Entry, TP,
                 // risk or cost edit. A crossed/inside-spread SL clears it.
@@ -2350,7 +2876,24 @@ namespace QuantowerMoneyManagement
                     "Preview only | " + coverageWarning;
                 DrawCell(g, footer, small, text,
                     new Rectangle(x + U(7), y + U(254), w - U(14), U(16)), layout.Near);
+
+                UpdateTestButtons(rawEntryReady, proposedLong, now);
+                DrawTestButton(g, executeButton, "Execute", testExecuteIssue, res);
+                DrawTestButton(g, breakEvenButton, "BE", testBeIssue, res);
+                DrawTestButton(g, closeHalfButton, "Close 50%", testHalfIssue, res);
+                string testStatus = testFeedback.Length != 0 ? testFeedback :
+                    ReadOnlyAccount == null ? "Test only | Select account" : "Test only | No orders sent";
+                DrawCell(g, testStatus, small, text,
+                    new Rectangle(x + U(7), y + U(341), w - U(14), U(16)), layout.Near);
             }
+        }
+
+        private static void DrawTestButton(Graphics g, Rectangle bounds, string label,
+            string issue, RenderResources res)
+        {
+            bool enabled = issue.Length == 0;
+            DrawButton(g, bounds, label, res.Font, enabled ? res.Text : res.DisabledText,
+                enabled ? res.Selected : res.Background, res.Border, res.Layout);
         }
 
         private void DrawValueRow(Graphics g, string name, string value, int x, int y,
