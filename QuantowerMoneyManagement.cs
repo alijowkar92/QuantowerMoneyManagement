@@ -1,4 +1,4 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.3).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.4).
 // No order submission, modification or cancellation.
 // Estimates for ONE new Market or Limit entry only. No account/day authorization.
 // Account equity, daily risk, existing positions/orders, and P95 execution
@@ -523,10 +523,12 @@ namespace QuantowerMoneyManagement
         private enum DragTarget { None, Panel, Stop, Entry, Reward }
         private DragTarget drag;
         private bool panelPositionSet;
+        private bool panelCollapsed;
         private Point panelOffset;
         private Point panelGrab;
         private Rectangle chartBounds;
         private Rectangle panelHeader;
+        private Rectangle collapseButton;
         private float layoutScale = 1f;
 
         // Cached derived colors: recalculate only when Settings colors change.
@@ -609,6 +611,7 @@ namespace QuantowerMoneyManagement
             limitMode = rewardEnabled = percentMode = false;
             riskBudget = null;
             panelPositionSet = false;
+            panelCollapsed = false;
             panelOffset = Point.Empty;
             calcReady = false;
             refreshRequested = false;
@@ -679,7 +682,7 @@ namespace QuantowerMoneyManagement
         private void ClearHitTargets()
         {
             button = rewardButton = handle = entryHandle = rewardHandle = Rectangle.Empty;
-            panel = panelHeader = chartBounds = Rectangle.Empty;
+            panel = panelHeader = collapseButton = chartBounds = Rectangle.Empty;
             usdButton = percentButton = riskButton = marketButton = limitButton = Rectangle.Empty;
         }
 
@@ -731,7 +734,26 @@ namespace QuantowerMoneyManagement
                     return;
                 }
 
-                if (usdButton.Contains(point) || percentButton.Contains(point))
+                if (collapseButton.Contains(point))
+                {
+                    // Preserve the on-screen anchor; the next paint clamps the
+                    // expanded panel upwards if it was dragged near the bottom.
+                    panelOffset = new Point(panel.Left - chartBounds.Left, panel.Top - chartBounds.Top);
+                    panelPositionSet = true;
+                    panelCollapsed = !panelCollapsed;
+                    // Invalidate hidden/stale controls immediately, before paint.
+                    // Do not change any line prices, risk inputs or modes.
+                    button = rewardButton = usdButton = percentButton = riskButton =
+                        marketButton = limitButton = Rectangle.Empty;
+                    if (drag != DragTarget.None)
+                    {
+                        drag = DragTarget.None;
+                        e.NeedMouseCapture = false;
+                    }
+                    e.Handled = true;
+                    e.NeedRedraw = true;
+                }
+                else if (usdButton.Contains(point) || percentButton.Contains(point))
                 {
                     bool nextMode = percentButton.Contains(point);
                     if (nextMode != percentMode)
@@ -1268,23 +1290,29 @@ namespace QuantowerMoneyManagement
                 var small = res.Small;
                 var layout = res.Layout;
 
-                int w = U(258), h = U(272);
+                int w = U(258), h = U(panelCollapsed ? 36 : 272);
                 Point pos = ClampPanelOffset(r, w, h,
                     panelPositionSet ? panelOffset.X : r.Width - U(160) - w,
                     panelPositionSet ? panelOffset.Y : U(35));
                 int x = r.Left + pos.X, y = r.Top + pos.Y;
                 panel = new Rectangle(x, y, w, h);
-                rewardButton = new Rectangle(panel.Right - U(49), y + U(5), U(42), U(26));
-                button = new Rectangle(rewardButton.Left - U(47), y + U(5), U(42), U(26));
-                panelHeader = new Rectangle(x + U(5), y + U(3), button.Left - x - U(9), U(30));
+                collapseButton = new Rectangle(panel.Right - U(31), y + U(5), U(26), U(26));
+                int headerLimit = collapseButton.Left;
                 int valueX = x + w / 2;
                 int valueW = panel.Right - valueX - U(7);
-                int half = (valueW - U(4)) / 2;
-                marketButton = new Rectangle(valueX, y + U(38), half, U(26));
-                limitButton = new Rectangle(valueX + half + U(4), y + U(38), valueW - half - U(4), U(26));
-                usdButton = new Rectangle(valueX, y + U(69), half, U(26));
-                percentButton = new Rectangle(valueX + half + U(4), y + U(69), valueW - half - U(4), U(26));
-                riskButton = new Rectangle(valueX, y + U(100), valueW, U(28));
+                if (!panelCollapsed)
+                {
+                    rewardButton = new Rectangle(collapseButton.Left - U(47), y + U(5), U(42), U(26));
+                    button = new Rectangle(rewardButton.Left - U(47), y + U(5), U(42), U(26));
+                    headerLimit = button.Left;
+                    int half = (valueW - U(4)) / 2;
+                    marketButton = new Rectangle(valueX, y + U(38), half, U(26));
+                    limitButton = new Rectangle(valueX + half + U(4), y + U(38), valueW - half - U(4), U(26));
+                    usdButton = new Rectangle(valueX, y + U(69), half, U(26));
+                    percentButton = new Rectangle(valueX + half + U(4), y + U(69), valueW - half - U(4), U(26));
+                    riskButton = new Rectangle(valueX, y + U(100), valueW, U(28));
+                }
+                panelHeader = new Rectangle(x + U(5), y + U(3), headerLimit - x - U(9), U(30));
                 // No stale overlay after the chart is resized, moved or re-laid out.
                 if (riskDialog != null &&
                     (editingField != riskButton || !riskDialog.OwnerUnchanged()))
@@ -1302,6 +1330,27 @@ namespace QuantowerMoneyManagement
                 DrawPriceHandle(g, entryHandle, "Entry", res);
                 DrawPriceHandle(g, handle, "SL", res);
 
+                g.FillRectangle(background, panel);
+                g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
+                for (int i = 0; i < 3; i++)
+                    g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
+                DrawCell(g, "MM v0.4.4", font, text,
+                    new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
+                g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
+                    collapseButton.Width - 1, collapseButton.Height - 1);
+                int arrowX = collapseButton.Left + collapseButton.Width / 2;
+                int arrowY = collapseButton.Top + collapseButton.Height / 2;
+                // Draw the chevron using existing GDI resources, not a font glyph.
+                int arrowDy = panelCollapsed ? U(3) : -U(3);
+                g.DrawLine(border, arrowX - U(5), arrowY - arrowDy, arrowX, arrowY + arrowDy);
+                g.DrawLine(border, arrowX, arrowY + arrowDy, arrowX + U(5), arrowY - arrowDy);
+                if (panelCollapsed) return;
+
+                DrawButton(g, button, "SL", font, text, double.IsFinite(stopPrice) ? selected : background, border, layout);
+                DrawButton(g, rewardButton, "TP", font, text,
+                    rewardEnabled ? selected : background, border, layout);
+
+                // Display-only calculations are unnecessary when the body is hidden.
                 string status = Preview(out int? quantity, out string rr, out string rewardStatus);
                 string risk = riskBudget.HasValue
                     ? riskBudget.Value.ToString("0.##", CultureInfo.InvariantCulture) + (percentMode ? " %" : " $")
@@ -1310,16 +1359,6 @@ namespace QuantowerMoneyManagement
                     ? stopPrice.ToString("0.##", CultureInfo.InvariantCulture) : "—";
                 string entryText = !limitMode ? "Market" : double.IsFinite(entryPrice)
                     ? entryPrice.ToString("0.##", CultureInfo.InvariantCulture) : "—";
-
-                g.FillRectangle(background, panel);
-                g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
-                for (int i = 0; i < 3; i++)
-                    g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.3", font, text,
-                    new Rectangle(x + U(24), y + U(3), button.Left - x - U(28), U(30)), layout.Near);
-                DrawButton(g, button, "SL", font, text, double.IsFinite(stopPrice) ? selected : background, border, layout);
-                DrawButton(g, rewardButton, "TP", font, text,
-                    rewardEnabled ? selected : background, border, layout);
 
                 int labelWidth = valueX - x - U(10);
                 DrawCell(g, "Order type", font, text, new Rectangle(x + U(7), y + U(38), labelWidth, U(26)), layout.Near);
