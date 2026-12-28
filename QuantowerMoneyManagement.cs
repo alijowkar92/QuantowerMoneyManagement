@@ -1,5 +1,9 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.14).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.15).
 // Three TEST-only click plans: Execute, BE, Close 50%.
+// BE/Close 50% TEST management may resolve a missing direct SL through one
+// explicitly matching Order.PositionId in the same account/connection/contract.
+// Missing/conflicting identifiers or ambiguous orders never establish coverage.
+// The previous direct-SL requirement for Execute remains unchanged.
 // TEMPORARY TEST-only clock tolerance: allow a source timestamp with known kind
 // up to 1000 ms ahead of local UTC to exercise the local TEST checks.
 // The strict guard remains unchanged; do not use the test reader for
@@ -283,10 +287,11 @@ namespace QuantowerMoneyManagement
             internal readonly string ActionIssue, PositionId, StopId, TargetId;
             internal readonly int OpenQuantity;
             internal readonly double OpenPrice, TargetPrice;
+            internal readonly bool StopByPositionId;
             internal Result(string warning, bool? positionLong = null, double stopPrice = double.NaN,
                 string actionIssue = "State unchecked", string positionId = null, int openQuantity = 0,
                 double openPrice = double.NaN, string stopId = null, string targetId = null,
-                double targetPrice = double.NaN)
+                double targetPrice = double.NaN, bool stopByPositionId = false)
             {
                 Warning = warning;
                 PositionLong = positionLong;
@@ -298,6 +303,7 @@ namespace QuantowerMoneyManagement
                 StopId = stopId;
                 TargetId = targetId;
                 TargetPrice = targetPrice;
+                StopByPositionId = stopByPositionId;
             }
         }
 
@@ -334,7 +340,7 @@ namespace QuantowerMoneyManagement
                 return "Opposite entry | check";
             if (double.IsFinite(proposedStop) && !SamePrice(result.StopPrice, proposedStop))
                 return "SL differs from live";
-            return "";
+            return result.StopByPositionId ? "SL by PositionId" : "";
         }
 
         // Identity is connection + explicit account + exact contract ID, not
@@ -416,15 +422,16 @@ namespace QuantowerMoneyManagement
                 bool isLong = side == Side.Buy;
                 Order linked = position.StopLoss;
                 string linkedId = linked?.Id;
-                // Require a direct SDK SL relation for the common stop.
-                // A chart line, an unrelated sell/buy stop, or an order
-                // holder attached to an unfilled entry is not coverage.
-                if (string.IsNullOrEmpty(linkedId)) return new Result(Unlinked, isLong);
-                if (!string.Equals(linked.ConnectionId, conn, StringComparison.Ordinal) ||
-                    !SameIdentity(id, conn, symbolId, linked.Account, linked.Symbol))
+                // Keep the existing direct relation as the first choice.
+                // Only its absence (not a conflicting/incomplete object) may
+                // use the explicit PositionId path for TEST management.
+                bool stopByPositionId = linked == null;
+                if (!stopByPositionId && string.IsNullOrEmpty(linkedId)) return new Result(Unlinked, isLong);
+                if (!stopByPositionId && (!string.Equals(linked.ConnectionId, conn, StringComparison.Ordinal) ||
+                    !SameIdentity(id, conn, symbolId, linked.Account, linked.Symbol)))
                     return new Result(Unknown, isLong);
-                double stop = linked.TriggerPrice;
-                if (!SamePrice(stop, stop)) return new Result(Unknown, isLong);
+                double stop = linked?.TriggerPrice ?? double.NaN;
+                if (!stopByPositionId && !SamePrice(stop, stop)) return new Result(Unknown, isLong);
 
                 // Initial action test supports a single shared stop and at
                 // most one fully linked TP. Do not silently include unrelated
@@ -435,6 +442,37 @@ namespace QuantowerMoneyManagement
                 double targetPrice = target?.Price ?? double.NaN;
                 var orders = Core.Instance.Orders;
                 if (orders == null || orders.Length > 2048) return new Result(Unknown, isLong);
+                if (stopByPositionId)
+                {
+                    bool missingId = false, differentId = false;
+                    // Reuse the same bounded order snapshot. A plain opposite
+                    // stop with matching size/price is NOT proof of a link.
+                    // Do not infer closing intent from direction or quantity.
+                    foreach (Order candidate in orders)
+                    {
+                        if (candidate == null) return new Result(Unknown, isLong);
+                        if (!string.Equals(candidate.ConnectionId, conn, StringComparison.Ordinal)) continue;
+                        if (!UsableIdentity(candidate.Account, candidate.Symbol)) return new Result(Unknown, isLong);
+                        if (!SameIdentity(id, conn, symbolId, candidate.Account, candidate.Symbol) ||
+                            !string.Equals(candidate.OrderTypeId, OrderType.Stop, StringComparison.Ordinal)) continue;
+                        string candidatePositionId = candidate.PositionId;
+                        if (!string.Equals(candidatePositionId, positionId, StringComparison.Ordinal))
+                        {
+                            if (string.IsNullOrEmpty(candidatePositionId)) missingId = true;
+                            else differentId = true;
+                            continue;
+                        }
+                        if (linked != null) return new Result("Multiple SL orders", isLong);
+                        linked = candidate;
+                    }
+                    if (linked == null)
+                        return new Result(missingId ? "Stop PosId missing" :
+                            differentId ? "Stop PosId mismatch" : Unlinked, isLong);
+                    linkedId = linked.Id;
+                    stop = linked.TriggerPrice;
+                    if (string.IsNullOrEmpty(linkedId) || !SamePrice(stop, stop))
+                        return new Result(Unknown, isLong);
+                }
                 var seen = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
                 bool primaryFound = false;
                 double covered = 0;
@@ -486,7 +524,8 @@ namespace QuantowerMoneyManagement
                             return new Result("SL type unchecked", isLong);
                         continue; // Plain limit exits are not SL coverage.
                     }
-                    if (!string.IsNullOrEmpty(order.PositionId) && !byPosition)
+                    if ((stopByPositionId && primary && !byPosition) ||
+                        (!string.IsNullOrEmpty(order.PositionId) && !byPosition))
                         return new Result(Unknown, isLong);
                     if (string.IsNullOrEmpty(order.Id) || !seen.Add(order.Id))
                         return new Result(Unknown, isLong);
@@ -505,8 +544,28 @@ namespace QuantowerMoneyManagement
                 // Reject obvious changes across the non-atomic cache read.
                 // Even an equal quantity here is not an authoritative live check.
                 if (symbol.Connection == null || symbol.Connection.State != ConnectionState.Connected ||
-                    position.Quantity != open || position.Side != side ||
-                    !string.Equals(position.StopLoss?.Id, linkedId, StringComparison.Ordinal) ||
+                    position.Quantity != open || position.Side != side)
+                    return new Result(Unknown, isLong);
+                if (stopByPositionId)
+                {
+                    // Recheck identity, source of association, type, status,
+                    // direction, price and observed quantity after the scan.
+                    // Any visible transition/conflict makes the plan unknown.
+                    if (position.StopLoss != null || stopCount != 1 ||
+                        !string.Equals(position.Id, positionId, StringComparison.Ordinal) ||
+                        !string.Equals(position.ConnectionId, conn, StringComparison.Ordinal) ||
+                        !SameIdentity(id, conn, symbolId, position.Account, position.Symbol) ||
+                        !string.Equals(linked.Id, linkedId, StringComparison.Ordinal) ||
+                        !string.Equals(linked.PositionId, positionId, StringComparison.Ordinal) ||
+                        !string.Equals(linked.ConnectionId, conn, StringComparison.Ordinal) ||
+                        !SameIdentity(id, conn, symbolId, linked.Account, linked.Symbol) ||
+                        !string.Equals(linked.OrderTypeId, OrderType.Stop, StringComparison.Ordinal) ||
+                        !OpenCandidate(linked.Status.ToString()) ||
+                        linked.Side != (isLong ? Side.Sell : Side.Buy) ||
+                        !SamePrice(linked.TriggerPrice, stop) || linked.RemainingQuantity != covered)
+                        return new Result(Unknown, isLong);
+                }
+                else if (!string.Equals(position.StopLoss?.Id, linkedId, StringComparison.Ordinal) ||
                     !SamePrice(position.StopLoss?.TriggerPrice ?? double.NaN, stop))
                     return new Result(Unknown, isLong);
 
@@ -520,7 +579,7 @@ namespace QuantowerMoneyManagement
                         !SamePrice(position.TakeProfit?.Price ?? double.NaN, targetPrice)))
                     actionIssue = "Position changed";
                 return new Result(QuantityWarning(open, covered), isLong, stop, actionIssue,
-                    positionId, (int)open, openPrice, linkedId, targetId, targetPrice);
+                    positionId, (int)open, openPrice, linkedId, targetId, targetPrice, stopByPositionId);
             }
             catch (Exception) { return new Result(Unknown); }
         }
@@ -617,6 +676,7 @@ namespace QuantowerMoneyManagement
         {
             return ScopeIssue(a).Length == 0 && ScopeIssue(b).Length == 0 &&
                 a.PositionLong == b.PositionLong && a.OpenQuantity == b.OpenQuantity &&
+                a.StopByPositionId == b.StopByPositionId &&
                 string.Equals(a.PositionId, b.PositionId, StringComparison.Ordinal) &&
                 string.Equals(a.StopId, b.StopId, StringComparison.Ordinal) &&
                 string.Equals(a.TargetId, b.TargetId, StringComparison.Ordinal) &&
@@ -630,6 +690,9 @@ namespace QuantowerMoneyManagement
             if (issue.Length != 0) return issue;
             if (state.PositionLong.HasValue)
             {
+                // This new association path is limited to management TESTs.
+                // Preserve the prior direct-stop gate for new-entry plans.
+                if (state.StopByPositionId) return StopCoverageProbe.Unlinked;
                 if (state.PositionLong.Value != isLong) return "Opposite position";
                 if (!StopCoverageProbe.SamePrice(state.StopPrice, stop)) return "SL differs from live";
             }
@@ -2893,7 +2956,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.14", font, text,
+                DrawCell(g, "MM v0.4.15", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
