@@ -1,4 +1,4 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.2).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.3).
 // No order submission, modification or cancellation.
 // Estimates for ONE new Market or Limit entry only. No account/day authorization.
 // Account equity, daily risk, existing positions/orders, and P95 execution
@@ -1057,8 +1057,8 @@ namespace QuantowerMoneyManagement
         private Point ClampPanelOffset(Rectangle r, int width, int height, int x, int y)
         {
             int margin = U(6);
-            // Keep a narrow lane available for the independently draggable SL handle.
-            int right = Math.Max(margin, r.Width - U(160) - width);
+            // Keep the entire panel inside the chart with symmetric margins.
+            int right = Math.Max(margin, r.Width - margin - width);
             int bottom = Math.Max(margin, r.Height - margin - height);
             return new Point(Math.Clamp(x, margin, right), Math.Clamp(y, margin, bottom));
         }
@@ -1218,8 +1218,10 @@ namespace QuantowerMoneyManagement
             if (!double.IsFinite(sy) || sy < chartRect.Top + U(14) || sy >= chartRect.Bottom - U(14))
                 return Rectangle.Empty;
             int py = (int)Math.Round(sy);
-            var grip = new Rectangle(chartRect.Right - U(49 + lane * 52),
-                py - U(13), U(42), U(26));
+            int gripWidth = U(42);
+            int laneGap = U(4);
+            var grip = new Rectangle(chartRect.Right - U(49) - lane * (gripWidth + laneGap),
+                py - U(13), gripWidth, U(26));
             g.DrawLine(line, chartRect.Left, py, grip.Left, py);
             return grip;
         }
@@ -1291,12 +1293,12 @@ namespace QuantowerMoneyManagement
                     inputStatus = "";
                 }
 
-                // Handles use separate lanes so equal/nearby prices can be moved
-                // independently. Draw the stop handle last, keeping its priority clear.
-                if (rewardEnabled) rewardHandle = DrawPriceLine(g, r, window, rewardPrice, 2, res.Reward);
-                if (limitMode) entryHandle = DrawPriceLine(g, r, window, entryPrice, 1, res.Entry);
+                // Fixed adjacent lanes, right to left: SL, TP, Entry. They stay
+                // independently draggable even at equal or nearby prices.
+                if (rewardEnabled) rewardHandle = DrawPriceLine(g, r, window, rewardPrice, 1, res.Reward);
+                if (limitMode) entryHandle = DrawPriceLine(g, r, window, entryPrice, 2, res.Entry);
                 handle = DrawPriceLine(g, r, window, stopPrice, 0, res.Stop);
-                DrawPriceHandle(g, rewardHandle, "RR", res);
+                DrawPriceHandle(g, rewardHandle, "TP", res);
                 DrawPriceHandle(g, entryHandle, "Entry", res);
                 DrawPriceHandle(g, handle, "SL", res);
 
@@ -1313,10 +1315,10 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.2", font, text,
+                DrawCell(g, "MM v0.4.3", font, text,
                     new Rectangle(x + U(24), y + U(3), button.Left - x - U(28), U(30)), layout.Near);
                 DrawButton(g, button, "SL", font, text, double.IsFinite(stopPrice) ? selected : background, border, layout);
-                DrawButton(g, rewardButton, "RR", font, text,
+                DrawButton(g, rewardButton, "TP", font, text,
                     rewardEnabled ? selected : background, border, layout);
 
                 int labelWidth = valueX - x - U(10);
