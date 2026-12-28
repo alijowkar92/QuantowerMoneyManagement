@@ -1,12 +1,16 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.3).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4).
 // No order submission, modification or cancellation.
-// Calculations below are estimates for ONE new market entry only.
+// Estimates for ONE new Market or Limit entry only. No account/day authorization.
 // Account equity, daily risk, existing positions/orders, and P95 execution
 // sampling are not yet integrated or validated.
 
 using System;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using TradingPlatform.BusinessLayer;
 using TradingPlatform.BusinessLayer.Chart;
 using TradingPlatform.BusinessLayer.Native;
@@ -48,6 +52,224 @@ namespace QuantowerMoneyManagement
                 return false;
             }
         }
+        // A favorable target must have positive reward after the estimated
+        // round-trip costs. Round target ticks down, risk ticks up.
+        internal static bool TryRatio(decimal entry, decimal stop, decimal target, decimal tickSize,
+            decimal tickValue, decimal commission, decimal slippage, out decimal ratio)
+        {
+            ratio = 0;
+            if (entry <= 0 || stop <= 0 || target <= 0 || stop == entry ||
+                tickSize <= 0 || tickValue <= 0 || commission < 0 || slippage < 0) return false;
+            if ((stop < entry && target <= entry) || (stop > entry && target >= entry)) return false;
+            try
+            {
+                decimal costs = commission + 2m * slippage * tickValue;
+                decimal risk = decimal.Ceiling(Math.Abs(entry - stop) / tickSize) * tickValue + costs;
+                decimal reward = decimal.Floor(Math.Abs(target - entry) / tickSize) * tickValue - costs;
+                if (risk <= 0 || reward <= 0) return false;
+                ratio = reward / risk;
+                return true;
+            }
+            catch (OverflowException) { return false; }
+        }
+    }
+
+    // Standard Windows dialog, created only when the user clicks Risk.
+    // No global keyboard hooks, additional application processes, or UI packages.
+    // The modal message loop is on a dedicated background thread, not the chart thread.
+    internal sealed class RiskInputDialog
+    {
+        private const int IDOK = 1, IDCANCEL = 2, EditId = 101, ErrorId = 102;
+        private const uint WM_INITDIALOG = 0x0110, WM_COMMAND = 0x0111, WM_CLOSE = 0x0010,
+            WM_NCDESTROY = 0x0082, EM_SETSEL = 0x00B1, EM_LIMITTEXT = 0x00C5,
+            CancelMessage = 0x8514;
+        private readonly bool percent;
+        private readonly decimal? initial;
+        private readonly Action<RiskInputDialog, decimal?, bool> completed;
+        private int cancelled;
+        private IntPtr dialogWindow;
+        private decimal? result;
+        private bool failed;
+
+        internal RiskInputDialog(bool percent, decimal? initial,
+            Action<RiskInputDialog, decimal?, bool> completed)
+        {
+            this.percent = percent;
+            this.initial = initial;
+            this.completed = completed;
+        }
+
+        internal void Start()
+        {
+            var thread = new Thread(Run) { IsBackground = true, Name = "QMM risk input" };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+        }
+
+        internal void Cancel()
+        {
+            Interlocked.Exchange(ref cancelled, 1);
+            IntPtr hwnd = Interlocked.CompareExchange(ref dialogWindow, IntPtr.Zero, IntPtr.Zero);
+            if (hwnd != IntPtr.Zero) PostMessageW(hwnd, CancelMessage, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        private void Run()
+        {
+            GCHandle pin = default;
+            try
+            {
+                if (Volatile.Read(ref cancelled) != 0) return;
+                byte[] template = BuildTemplate(percent);
+                pin = GCHandle.Alloc(template, GCHandleType.Pinned);
+                DialogProcedure procedure = ProcessMessage;
+                IntPtr value = DialogBoxIndirectParamW(GetModuleHandleW(null),
+                    pin.AddrOfPinnedObject(), IntPtr.Zero, procedure, IntPtr.Zero);
+                GC.KeepAlive(procedure);
+                if (value == new IntPtr(-1)) failed = true;
+            }
+            catch (Exception)
+            {
+                failed = true;
+                result = null;
+            }
+            finally
+            {
+                if (pin.IsAllocated) pin.Free();
+                Interlocked.Exchange(ref dialogWindow, IntPtr.Zero);
+                if (Volatile.Read(ref cancelled) != 0) result = null;
+                completed(this, result, failed);
+            }
+        }
+
+        private IntPtr ProcessMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
+        {
+            try
+            {
+                if (message == WM_INITDIALOG)
+                {
+                    Interlocked.Exchange(ref dialogWindow, hwnd);
+                    if (Volatile.Read(ref cancelled) != 0)
+                    {
+                        EndDialog(hwnd, IntPtr.Zero);
+                        return new IntPtr(1);
+                    }
+                    SetDlgItemTextW(hwnd, EditId,
+                        initial?.ToString("0.##", CultureInfo.CurrentCulture) ?? "");
+                    IntPtr edit = GetDlgItem(hwnd, EditId);
+                    SendMessageW(edit, EM_LIMITTEXT, new IntPtr(18), IntPtr.Zero);
+                    SetFocus(edit);
+                    SendMessageW(edit, EM_SETSEL, IntPtr.Zero, new IntPtr(-1));
+                    return IntPtr.Zero;  // Focus was assigned explicitly.
+                }
+                if (message == WM_COMMAND)
+                {
+                    int id = (int)(wParam.ToInt64() & 0xffff);
+                    if (id == IDOK)
+                    {
+                        var buffer = new StringBuilder(64);
+                        GetDlgItemTextW(hwnd, EditId, buffer, buffer.Capacity);
+                        const NumberStyles style = NumberStyles.AllowDecimalPoint |
+                            NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite;
+                        string value = buffer.ToString();
+                        bool parsed = decimal.TryParse(value, style, CultureInfo.CurrentCulture, out decimal amount) ||
+                            decimal.TryParse(value, style, CultureInfo.InvariantCulture, out amount);
+                        if (!parsed || amount <= 0 || decimal.Round(amount, 2) != amount ||
+                            (percent && amount > 100))
+                        {
+                            SetDlgItemTextW(hwnd, ErrorId, percent ? "Enter 0.01 to 100%" : "Positive amount, max 2 decimals");
+                            return new IntPtr(1);
+                        }
+                        if (Volatile.Read(ref cancelled) == 0) result = amount;
+                        EndDialog(hwnd, new IntPtr(1));
+                        return new IntPtr(1);
+                    }
+                    if (id == IDCANCEL)
+                    {
+                        EndDialog(hwnd, IntPtr.Zero);
+                        return new IntPtr(1);
+                    }
+                }
+                if (message == WM_CLOSE || (message == CancelMessage && Volatile.Read(ref cancelled) != 0))
+                {
+                    EndDialog(hwnd, IntPtr.Zero);
+                    return new IntPtr(1);
+                }
+                if (message == WM_NCDESTROY)
+                    Interlocked.Exchange(ref dialogWindow, IntPtr.Zero);
+                return IntPtr.Zero;
+            }
+            catch (Exception)
+            {
+                failed = true;
+                result = null;
+                EndDialog(hwnd, IntPtr.Zero);
+                return new IntPtr(1);
+            }
+        }
+
+        // Standard Win32 DLGTEMPLATE/DLGITEMTEMPLATE, WORD strings,
+        // DWORD-aligned items. Built-in EDIT/STATIC/BUTTON control classes.
+        private static byte[] BuildTemplate(bool percent)
+        {
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream, Encoding.Unicode, true);
+            const uint visible = 0x50000000u;               // WS_CHILD | WS_VISIBLE
+            const uint tab = 0x00010000u;                   // WS_TABSTOP
+            writer.Write(0x80C808C0u);                      // popup/caption/sysmenu, modal frame, font, center
+            writer.Write(0u);
+            writer.Write((ushort)5);
+            writer.Write((short)0); writer.Write((short)0);
+            writer.Write((short)174); writer.Write((short)76);
+            writer.Write((ushort)0); writer.Write((ushort)0);
+            WriteText(writer, percent ? "Risk (%)" : "Risk (USD)");
+            writer.Write((ushort)9);
+            WriteText(writer, "Segoe UI");
+            Item(writer, visible, 8, 7, 158, 10, 100, 0x82, "Risk for the next entry");
+            Item(writer, visible | tab | 0x00800080u, 8, 19, 158, 15, EditId, 0x81, "");
+            Item(writer, visible, 8, 37, 158, 11, ErrorId, 0x82, "");
+            Item(writer, visible | tab | 1u, 60, 53, 50, 15, IDOK, 0x80, "OK");
+            Item(writer, visible | tab, 116, 53, 50, 15, IDCANCEL, 0x80, "Cancel");
+            return stream.ToArray();
+        }
+
+        private static void WriteText(BinaryWriter writer, string value)
+        {
+            foreach (char c in value) writer.Write((ushort)c);
+            writer.Write((ushort)0);
+        }
+
+        private static void Item(BinaryWriter writer, uint style, short x, short y, short w, short h,
+            ushort id, ushort controlClass, string title)
+        {
+            while ((writer.BaseStream.Position & 3) != 0) writer.Write((byte)0);
+            writer.Write(style); writer.Write(0u);
+            writer.Write(x); writer.Write(y); writer.Write(w); writer.Write(h);
+            writer.Write(id); writer.Write((ushort)0xffff); writer.Write(controlClass);
+            WriteText(writer, title);
+            writer.Write((ushort)0);
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr DialogProcedure(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr DialogBoxIndirectParamW(IntPtr instance, IntPtr template, IntPtr owner,
+            DialogProcedure callback, IntPtr parameter);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr GetModuleHandleW(string module);
+        [DllImport("user32.dll")]
+        private static extern bool EndDialog(IntPtr dialog, IntPtr result);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern bool SetDlgItemTextW(IntPtr dialog, int id, string text);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint GetDlgItemTextW(IntPtr dialog, int id, StringBuilder text, int length);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetFocus(IntPtr window);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     }
 
     public sealed class QuantowerMoneyManagement : Indicator
@@ -67,13 +289,19 @@ namespace QuantowerMoneyManagement
         [InputParameter("Panel color", 5)]
         public Color PanelColor = Color.FromArgb(31, 44, 54);
 
+        [InputParameter("Limit entry line color", 6)]
+        public Color EntryColor = Color.FromArgb(123, 170, 207);
+
+        [InputParameter("Reward line color", 7)]
+        public Color RewardColor = Color.FromArgb(120, 185, 164);
+
         // Conservative prototype-only freshness guard, not a measured SLA.
         private static readonly TimeSpan QuoteAgeLimit = TimeSpan.FromSeconds(5);
         private readonly object ui = new object();
         private IChart chart;
         private bool active;
-        private bool dragging;
-        private bool draggingPanel;
+        private enum DragTarget { None, Panel, Stop, Entry, Reward }
+        private DragTarget drag;
         private bool panelPositionSet;
         private Point panelOffset;
         private Point panelGrab;
@@ -91,26 +319,31 @@ namespace QuantowerMoneyManagement
         private Color effectiveBorderColor;
 
         private double stopPrice = double.NaN;
-        private Rectangle button;
-        private Rectangle handle;
-        private Rectangle panel;
-        private Rectangle usdButton;
-        private Rectangle percentButton;
-        private Rectangle riskButton;
+        private double entryPrice = double.NaN;
+        private double rewardPrice = double.NaN;
+        private bool limitMode;
+        private bool rewardEnabled;
+        private Rectangle button, rewardButton, handle, entryHandle, rewardHandle;
+        private Rectangle panel, usdButton, percentButton, riskButton, marketButton, limitButton;
 
-        // Risk is session-local, not an indicator setting. Changing mode clears it.
+        // Risk is session-local; changing currency clears it.
         private bool percentMode;
         private decimal? riskBudget;
-        private bool editingRisk;
-        private string draftRisk = "";
-        private bool replaceDraft;
-        private string editorError = "";
-        private Rectangle editor;
-        private readonly Rectangle[] digitKeys = new Rectangle[12];
-        private Rectangle cancelKey;
-        private Rectangle applyKey;
-        private static readonly string[] KeyLabels =
-            { "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "Del" };
+        private RiskInputDialog riskDialog;
+        private bool refreshRequested;
+        private string inputStatus = "";
+
+        // The size/ratio cache is keyed by every numeric input to those pure
+        // calculations. Quotes, timestamp, tick metadata and validity are still
+        // checked on each paint before a cached calculation can be displayed.
+        private bool calcReady;
+        private (decimal? budget, decimal entry, decimal stop, decimal? target,
+            decimal tick, decimal value, decimal fee, decimal slip) calcKey;
+        private int cachedQty;
+        private decimal? cachedRatio;
+        private bool cachedSizeValid;
+
+        private RenderResources render;
 
         public QuantowerMoneyManagement() : base()
         {
@@ -126,18 +359,14 @@ namespace QuantowerMoneyManagement
             lock (ui)
             {
                 active = true;
-                stopPrice = double.NaN;
-                dragging = false;
-                draggingPanel = false;
-                ResetRisk();
-                ClearHitTargets();
+                ResetSession();
                 ConnectChart(CurrentChart);
             }
         }
 
         protected override void OnUpdate(UpdateArgs args)
         {
-            // No trading or history scans. The chart renders the latest preview.
+            // No trading or history scans.
         }
 
         protected override void OnClear()
@@ -146,46 +375,71 @@ namespace QuantowerMoneyManagement
             {
                 active = false;
                 ConnectChart(null);
-                dragging = false;
-                draggingPanel = false;
-                stopPrice = double.NaN;
-                ResetRisk();
-                ClearHitTargets();
+                ResetSession();
+                render?.Dispose();
+                render = null;
             }
         }
 
-        private void ResetRisk()
+        private void ResetSession()
         {
-            percentMode = false;
+            drag = DragTarget.None;
+            stopPrice = entryPrice = rewardPrice = double.NaN;
+            limitMode = rewardEnabled = percentMode = false;
             riskBudget = null;
-            CloseEditor();
+            panelPositionSet = false;
+            panelOffset = Point.Empty;
+            calcReady = false;
+            refreshRequested = false;
+            inputStatus = "";
+            CancelRiskDialog();
+            ClearHitTargets();
         }
 
-        private void CloseEditor()
+        private void CancelRiskDialog()
         {
-            editingRisk = false;
-            draftRisk = "";
-            replaceDraft = false;
-            editorError = "";
-            editor = Rectangle.Empty;
-            cancelKey = Rectangle.Empty;
-            applyKey = Rectangle.Empty;
+            RiskInputDialog dialog = riskDialog;
+            riskDialog = null;
+            dialog?.Cancel();
+        }
+
+        private void OpenRiskDialog()
+        {
+            if (riskDialog != null) return;
+            inputStatus = "";
+            var dialog = new RiskInputDialog(percentMode, riskBudget, RiskDialogCompleted);
+            riskDialog = dialog;
+            try { dialog.Start(); }
+            catch (Exception)
+            {
+                riskDialog = null;
+                inputStatus = "Risk editor unavailable";
+            }
+        }
+
+        // Called on the dialog thread. Never call chart APIs from this thread.
+        // On the next chart repaint or mouse event the visible value is refreshed.
+        private void RiskDialogCompleted(RiskInputDialog dialog, decimal? value, bool failed)
+        {
+            lock (ui)
+            {
+                if (!active || !ReferenceEquals(dialog, riskDialog)) return;
+                riskDialog = null;
+                if (value.HasValue && !failed)
+                {
+                    riskBudget = value;
+                    calcReady = false;
+                }
+                inputStatus = failed ? "Risk editor unavailable" : "";
+                refreshRequested = true;
+            }
         }
 
         private void ClearHitTargets()
         {
-            button = Rectangle.Empty;
-            handle = Rectangle.Empty;
-            panel = Rectangle.Empty;
-            panelHeader = Rectangle.Empty;
-            chartBounds = Rectangle.Empty;
-            usdButton = Rectangle.Empty;
-            percentButton = Rectangle.Empty;
-            riskButton = Rectangle.Empty;
-            editor = Rectangle.Empty;
-            cancelKey = Rectangle.Empty;
-            applyKey = Rectangle.Empty;
-            Array.Clear(digitKeys, 0, digitKeys.Length);
+            button = rewardButton = handle = entryHandle = rewardHandle = Rectangle.Empty;
+            panel = panelHeader = chartBounds = Rectangle.Empty;
+            usdButton = percentButton = riskButton = marketButton = limitButton = Rectangle.Empty;
         }
 
         // All subscription changes occur under ui.
@@ -207,13 +461,7 @@ namespace QuantowerMoneyManagement
                 chart.MouseUp += MouseUp;
                 chart.MouseLeave += MouseLeave;
             }
-            dragging = false;
-            draggingPanel = false;
-            panelPositionSet = false;
-            panelOffset = Point.Empty;
-            stopPrice = double.NaN;
-            ResetRisk();
-            ClearHitTargets();
+            ResetSession();
         }
 
         private void MouseDown(object sender, ChartMouseNativeEventArgs e)
@@ -224,19 +472,20 @@ namespace QuantowerMoneyManagement
             lock (ui)
             {
                 if (!active || !ReferenceEquals(e.Chart, chart)) return;
+                if (refreshRequested)
+                {
+                    refreshRequested = false;
+                    e.NeedRedraw = true;
+                }
 
                 Point point = e.Location;
-                // The editor is inert outside its own hit area; an outside
-                // click closes the draft without committing any change.
-                if (editingRisk)
+                // While the separate editor is open, panel/line interactions
+                // are ignored. Closing/cancelling it restores the prior state.
+                if (riskDialog != null)
                 {
-                    if (editor.Contains(point))
-                        EditRiskAt(point);
-                    else
-                        CloseEditor();
-
-                    e.Handled = true;
-                    e.NeedRedraw = true;
+                    if (panel.Contains(point) || handle.Contains(point) ||
+                        entryHandle.Contains(point) || rewardHandle.Contains(point))
+                        e.Handled = true;
                     return;
                 }
 
@@ -247,105 +496,66 @@ namespace QuantowerMoneyManagement
                     {
                         percentMode = nextMode;
                         riskBudget = null;
+                        calcReady = false;
+                        inputStatus = "";
+                        e.NeedRedraw = true;
                     }
                     e.Handled = true;
-                    e.NeedRedraw = true;
                 }
                 else if (riskButton.Contains(point))
                 {
-                    editingRisk = true;
-                    draftRisk = riskBudget?.ToString("0.##", CultureInfo.InvariantCulture) ?? "";
-                    replaceDraft = true;
-                    editorError = "";
+                    OpenRiskDialog();
                     e.Handled = true;
                     e.NeedRedraw = true;
                 }
-                else if (!button.IsEmpty && button.Contains(point))
+                else if (marketButton.Contains(point) || limitButton.Contains(point))
                 {
-                    // Create (or recenter an off-screen) SL on ONE click.
-                    if (!double.IsFinite(stopPrice) || handle.IsEmpty)
+                    bool nextMode = limitButton.Contains(point);
+                    if (nextMode != limitMode)
                     {
-                        Rectangle r = e.Window.ClientRectangle;
-                        SetStop(e.Window, r.Top + r.Height / 2.0);
+                        limitMode = nextMode;
+                        entryPrice = limitMode ? CenterPrice(e.Window) : double.NaN;
+                        calcReady = false;
+                        e.NeedRedraw = true;
                     }
                     e.Handled = true;
+                }
+                else if (rewardButton.Contains(point))
+                {
+                    rewardEnabled = !rewardEnabled;
+                    rewardPrice = rewardEnabled ? CenterPrice(e.Window) : double.NaN;
+                    calcReady = false;
+                    e.Handled = true;
                     e.NeedRedraw = true;
+                }
+                else if (button.Contains(point))
+                {
+                    if (!double.IsFinite(stopPrice) || handle.IsEmpty)
+                    {
+                        stopPrice = CenterPrice(e.Window);
+                        calcReady = false;
+                        e.NeedRedraw = true;
+                    }
+                    e.Handled = true;
                 }
                 else if (panelHeader.Contains(point))
                 {
-                    // Moving the header cannot modify risk or the stop.
-                    dragging = false;
-                    draggingPanel = true;
+                    drag = DragTarget.Panel;
                     panelGrab = new Point(point.X - panel.Left, point.Y - panel.Top);
                     e.Handled = true;
                     e.NeedMouseCapture = true;
-                    e.NeedRedraw = true;
                 }
                 else if (panel.Contains(point))
                 {
-                    // Consume clicks on read-only panel cells.
                     e.Handled = true;
                 }
-                else if (!handle.IsEmpty && handle.Contains(point))
+                else if (handle.Contains(point) || entryHandle.Contains(point) || rewardHandle.Contains(point))
                 {
-                    draggingPanel = false;
-                    dragging = true;
+                    drag = handle.Contains(point) ? DragTarget.Stop :
+                        entryHandle.Contains(point) ? DragTarget.Entry : DragTarget.Reward;
                     e.Handled = true;
                     e.NeedMouseCapture = true;
                 }
-            }
-        }
-
-        private void EditRiskAt(Point point)
-        {
-            if (cancelKey.Contains(point))
-            {
-                CloseEditor();
-                return;
-            }
-            if (applyKey.Contains(point))
-            {
-                if (!decimal.TryParse(draftRisk, NumberStyles.AllowDecimalPoint,
-                        CultureInfo.InvariantCulture, out decimal amount) ||
-                    amount <= 0 || (percentMode && amount > 100))
-                {
-                    editorError = percentMode ? "Enter 0.01 to 100%" : "Enter a positive amount";
-                    return;
-                }
-                riskBudget = amount;
-                CloseEditor();
-                return;
-            }
-
-            for (int i = 0; i < digitKeys.Length; i++)
-            {
-                if (!digitKeys[i].Contains(point)) continue;
-                editorError = "";
-                string key = KeyLabels[i];
-                if (key == "Del")
-                {
-                    replaceDraft = false;
-                    if (draftRisk.Length > 0)
-                        draftRisk = draftRisk.Substring(0, draftRisk.Length - 1);
-                    return;
-                }
-                if (replaceDraft)
-                {
-                    draftRisk = "";
-                    replaceDraft = false;
-                }
-                if (key == ".")
-                {
-                    if (draftRisk.Contains(".")) return;
-                    if (draftRisk.Length == 0) draftRisk = "0";
-                }
-                // Keep the entire value visible and restrict it to two decimals.
-                if (draftRisk.Length >= 15) return;
-                int dot = draftRisk.IndexOf('.');
-                if (dot >= 0 && draftRisk.Length - dot - 1 >= 2) return;
-                if (draftRisk == "0" && key != ".") draftRisk = "";
-                draftRisk += key;
-                return;
             }
         }
 
@@ -353,65 +563,90 @@ namespace QuantowerMoneyManagement
         {
             lock (ui)
             {
-                if (!active || (!dragging && !draggingPanel) || !ReferenceEquals(e.Chart, chart) ||
-                    e.Window == null || !e.Window.IsMainWindow) return;
+                if (!active || !ReferenceEquals(e.Chart, chart)) return;
+                if (refreshRequested)
+                {
+                    refreshRequested = false;
+                    e.NeedRedraw = true;
+                }
+                if (drag == DragTarget.None || e.Window == null || !e.Window.IsMainWindow) return;
 
-                if (draggingPanel)
+                if (drag == DragTarget.Panel)
                 {
                     if (!chartBounds.IsEmpty && !panel.IsEmpty)
                     {
-                        panelOffset = ClampPanelOffset(chartBounds, panel.Width, panel.Height,
-                            e.X - panelGrab.X - chartBounds.Left,
-                            e.Y - panelGrab.Y - chartBounds.Top);
-                        panelPositionSet = true;
+                        Point previous = panelPositionSet
+                            ? ClampPanelOffset(chartBounds, panel.Width, panel.Height, panelOffset.X, panelOffset.Y)
+                            : new Point(panel.Left - chartBounds.Left, panel.Top - chartBounds.Top);
+                        Point next = ClampPanelOffset(chartBounds, panel.Width, panel.Height,
+                            e.X - panelGrab.X - chartBounds.Left, e.Y - panelGrab.Y - chartBounds.Top);
+                        if (next != previous)
+                        {
+                            panelOffset = next;
+                            panelPositionSet = true;
+                            e.NeedRedraw = true;
+                        }
                     }
                     e.Handled = true;
                     e.NeedMouseCapture = true;
-                    e.NeedRedraw = true;
                     return;
                 }
 
                 Rectangle r = e.Window.ClientRectangle;
                 double y = Math.Clamp((double)e.Y, r.Top, Math.Max(r.Top, r.Bottom - 1));
-                SetStop(e.Window, y);
+                double nextPrice = PriceAt(e.Window, y);
+                if (double.IsFinite(nextPrice))
+                {
+                    double previous = drag == DragTarget.Stop ? stopPrice :
+                        drag == DragTarget.Entry ? entryPrice : rewardPrice;
+                    // Request a redraw only if a real, tick-rounded price changes.
+                    if (nextPrice != previous)
+                    {
+                        if (drag == DragTarget.Stop) stopPrice = nextPrice;
+                        else if (drag == DragTarget.Entry) entryPrice = nextPrice;
+                        else if (drag == DragTarget.Reward) rewardPrice = nextPrice;
+                        calcReady = false;
+                        e.NeedRedraw = true;
+                    }
+                }
                 e.Handled = true;
                 e.NeedMouseCapture = true;
-                e.NeedRedraw = true;
             }
         }
 
-        private void MouseUp(object sender, ChartMouseNativeEventArgs e)
-        {
-            EndDrag(e);
-        }
-
-        private void MouseLeave(object sender, ChartMouseNativeEventArgs e)
-        {
-            EndDrag(e);
-        }
+        private void MouseUp(object sender, ChartMouseNativeEventArgs e) => EndDrag(e);
+        private void MouseLeave(object sender, ChartMouseNativeEventArgs e) => EndDrag(e);
 
         private void EndDrag(ChartMouseNativeEventArgs e)
         {
             lock (ui)
             {
-                if ((!dragging && !draggingPanel) || !ReferenceEquals(e.Chart, chart)) return;
-                dragging = false;
-                draggingPanel = false;
+                if (drag == DragTarget.None || !ReferenceEquals(e.Chart, chart)) return;
+                drag = DragTarget.None;
                 e.Handled = true;
                 e.NeedMouseCapture = false;
-                e.NeedRedraw = true;
             }
         }
 
-        private void SetStop(IChartWindow window, double y)
+        private double CenterPrice(IChartWindow window)
         {
-            if (window.CoordinatesConverter == null || Symbol == null) return;
-            double price = window.CoordinatesConverter.GetPrice(y);
-            if (!double.IsFinite(price) || price <= 0) return;
-            double tick = Symbol.GetTickSize(price);
-            if (!double.IsFinite(tick) || tick <= 0) return;
-            double rounded = Math.Round(price / tick, MidpointRounding.AwayFromZero) * tick;
-            if (double.IsFinite(rounded) && rounded > 0) stopPrice = rounded;
+            Rectangle r = window.ClientRectangle;
+            return PriceAt(window, r.Top + r.Height / 2.0);
+        }
+
+        private double PriceAt(IChartWindow window, double y)
+        {
+            try
+            {
+                if (window.CoordinatesConverter == null || Symbol == null) return double.NaN;
+                double price = window.CoordinatesConverter.GetPrice(y);
+                if (!double.IsFinite(price) || price <= 0) return double.NaN;
+                double tick = Symbol.GetTickSize(price);
+                if (!double.IsFinite(tick) || tick <= 0) return double.NaN;
+                double rounded = Math.Round(price / tick, MidpointRounding.AwayFromZero) * tick;
+                return double.IsFinite(rounded) && rounded > 0 ? rounded : double.NaN;
+            }
+            catch (Exception) { return double.NaN; }
         }
 
         private static bool ReadNumber(string text, out decimal number)
@@ -446,12 +681,14 @@ namespace QuantowerMoneyManagement
             return true;
         }
 
-        private string Preview(double stop, out int? quantity)
+        private string Preview(out int? quantity, out string ratioText, out string rewardStatus)
         {
             quantity = null;
-            if (!riskBudget.HasValue || riskBudget.Value <= 0) return "Set risk";
-            if (percentMode) return "Account equity not verified";
-            if (!double.IsFinite(stop)) return "Click SL to create a line";
+            ratioText = rewardEnabled ? "—" : "Off";
+            rewardStatus = "";
+            if (!string.IsNullOrEmpty(inputStatus)) return inputStatus;
+            if (riskDialog != null) return "Editing risk";
+            if (!double.IsFinite(stopPrice)) return "Click SL to create a line";
             try
             {
                 Symbol s = Symbol;
@@ -461,7 +698,6 @@ namespace QuantowerMoneyManagement
                 if (s.Connection == null || s.Connection.State != ConnectionState.Connected)
                     return "Waiting for connected quotes";
 
-                // Read a consistent timestamp around Bid/Ask.
                 DateTime time = s.QuoteDateTime;
                 double bid = s.Bid;
                 double ask = s.Ask;
@@ -472,17 +708,35 @@ namespace QuantowerMoneyManagement
                 if (age < TimeSpan.Zero || age > QuoteAgeLimit)
                     return "Waiting for fresh quotes";
 
-                if (!double.IsFinite(bid) || !double.IsFinite(ask) ||
-                    bid <= 0 || ask < bid) return "Invalid Bid / Ask";
+                if (!double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid)
+                    return "Invalid Bid / Ask";
 
                 decimal entry;
                 string direction;
-                if (stop < bid)
+                if (limitMode)
+                {
+                    if (!double.IsFinite(entryPrice)) return "Set Limit entry";
+                    if (stopPrice < entryPrice)
+                    {
+                        if (entryPrice >= ask) return "Buy Limit must be below Ask";
+                        if (stopPrice >= bid) return "Price at or below SL";
+                        direction = "LONG";
+                    }
+                    else if (stopPrice > entryPrice)
+                    {
+                        if (entryPrice <= bid) return "Sell Limit must be above Bid";
+                        if (stopPrice <= ask) return "Price at or above SL";
+                        direction = "SHORT";
+                    }
+                    else return "Entry and SL must differ";
+                    entry = (decimal)entryPrice;
+                }
+                else if (stopPrice < bid)
                 {
                     direction = "LONG";
                     entry = (decimal)ask;
                 }
-                else if (stop > ask)
+                else if (stopPrice > ask)
                 {
                     direction = "SHORT";
                     entry = (decimal)bid;
@@ -496,23 +750,50 @@ namespace QuantowerMoneyManagement
                     Math.Abs(actualCost - (double)tickValue) > 0.0000001)
                     return "Tick size / value not verified";
 
-                decimal budget = riskBudget.Value;
                 if (!ReadNumber(Commission, out decimal commission) || commission < 0)
                     return "Set round-trip commission";
                 if (!ReadNumber(SlippageTicks, out decimal slippage) || slippage < 0)
                     return "Set initial slippage in ticks";
 
-                if (!RiskEngine.TrySize(budget, entry, (decimal)stop, tick, tickValue,
-                    commission, slippage, out int qty, out _))
-                    return "Risk inputs invalid";
-
-                quantity = qty;
-                return qty == 0 ? "Below minimum contract risk" : direction + " | Entry estimate";
+                decimal? target = rewardEnabled && double.IsFinite(rewardPrice) ? (decimal)rewardPrice : null;
+                decimal? sizingBudget = !percentMode && riskBudget.HasValue && riskBudget.Value > 0
+                    ? riskBudget : null;
+                var key = (sizingBudget, entry, (decimal)stopPrice, target, tick, tickValue, commission, slippage);
+                if (!calcReady || key != calcKey)
+                {
+                    calcKey = key;
+                    cachedQty = 0;
+                    cachedSizeValid = sizingBudget.HasValue &&
+                        RiskEngine.TrySize(sizingBudget.Value, entry, (decimal)stopPrice, tick, tickValue,
+                            commission, slippage, out cachedQty, out _);
+                    cachedRatio = null;
+                    if (rewardEnabled && target.HasValue &&
+                        RiskEngine.TryRatio(entry, (decimal)stopPrice, target.Value, tick, tickValue,
+                            commission, slippage, out decimal rr))
+                        cachedRatio = rr;
+                    calcReady = true;
+                }
+                if (rewardEnabled)
+                {
+                    if (!target.HasValue) rewardStatus = "Set Reward line";
+                    else if ((direction == "LONG" && target.Value <= entry) ||
+                        (direction == "SHORT" && target.Value >= entry))
+                        rewardStatus = "Reward on wrong side of entry";
+                    else if (!cachedRatio.HasValue) rewardStatus = "Net reward not positive";
+                    else ratioText = "1 : " + (cachedRatio.Value < 0.01m
+                        ? "<0.01" : cachedRatio.Value.ToString("0.00", CultureInfo.InvariantCulture));
+                }
+                if (!riskBudget.HasValue || riskBudget.Value <= 0) return "Set risk";
+                if (percentMode) return "Account equity not verified";
+                if (!cachedSizeValid) return "Risk inputs invalid";
+                quantity = cachedQty;
+                return cachedQty == 0 ? "Below minimum contract risk" : direction + " | Entry estimate";
             }
             catch (Exception)
             {
-                // A failed read or calculation must never produce a quantity.
                 quantity = null;
+                ratioText = rewardEnabled ? "—" : "Off";
+                rewardStatus = "";
                 return "Data unavailable";
             }
         }
@@ -524,7 +805,7 @@ namespace QuantowerMoneyManagement
         {
             int margin = U(6);
             // Keep a narrow lane available for the independently draggable SL handle.
-            int right = Math.Max(margin, r.Width - U(56) - width);
+            int right = Math.Max(margin, r.Width - U(160) - width);
             int bottom = Math.Max(margin, r.Height - margin - height);
             return new Point(Math.Clamp(x, margin, right), Math.Clamp(y, margin, bottom));
         }
@@ -576,7 +857,7 @@ namespace QuantowerMoneyManagement
                 effectiveBorderColor = effectiveTextColor;
         }
 
-        // Three text layouts per frame, shared across every cell and button.
+        // Three reusable text layouts, shared across every cell and paint.
         private sealed class TextLayout : IDisposable
         {
             internal readonly StringFormat Near = Create(StringAlignment.Near);
@@ -615,6 +896,79 @@ namespace QuantowerMoneyManagement
             DrawCell(g, value, font, text, bounds, layout.Center);
         }
 
+        // GDI+ resources are reused across paint calls and disposed on
+        // indicator clear or visual-setting/DPI changes.
+        private sealed class RenderResources : IDisposable
+        {
+            internal readonly (int panel, int text, int selection, int border, int stop, int entry, int reward, float scale) Key;
+            internal readonly SolidBrush Background, Text, Selected;
+            internal readonly Pen Border, Stop, Entry, Reward;
+            internal readonly Font Font, Small;
+            internal readonly TextLayout Layout;
+
+            internal RenderResources(Color panel, Color text, Color selection, Color border,
+                Color stop, Color entry, Color reward, float scale)
+            {
+                Key = (panel.ToArgb(), text.ToArgb(), selection.ToArgb(), border.ToArgb(),
+                    stop.ToArgb(), entry.ToArgb(), reward.ToArgb(), scale);
+                Background = new SolidBrush(panel);
+                Text = new SolidBrush(text);
+                Selected = new SolidBrush(selection);
+                Border = new Pen(border, Math.Max(1f, scale));
+                Stop = new Pen(stop, 1.5f * scale);
+                Entry = new Pen(entry, 1.5f * scale) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash };
+                Reward = new Pen(reward, 1.5f * scale) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dot };
+                Font = new Font("Segoe UI", 13f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+                Small = new Font("Segoe UI", 12f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+                Layout = new TextLayout();
+            }
+
+            public void Dispose()
+            {
+                Layout.Dispose(); Font.Dispose(); Small.Dispose();
+                Border.Dispose(); Stop.Dispose(); Entry.Dispose(); Reward.Dispose();
+                Background.Dispose(); Text.Dispose(); Selected.Dispose();
+            }
+        }
+
+        private RenderResources GetRenderResources()
+        {
+            ResolvePalette();
+            var key = (effectivePanelColor.ToArgb(), effectiveTextColor.ToArgb(),
+                effectiveSelectedColor.ToArgb(), effectiveBorderColor.ToArgb(),
+                StopColor.ToArgb(), EntryColor.ToArgb(), RewardColor.ToArgb(), layoutScale);
+            if (render == null || render.Key != key)
+            {
+                render?.Dispose();
+                render = null;
+                render = new RenderResources(effectivePanelColor, effectiveTextColor, effectiveSelectedColor,
+                    effectiveBorderColor, StopColor, EntryColor, RewardColor, layoutScale);
+            }
+            return render;
+        }
+
+        private Rectangle DrawPriceLine(Graphics g, Rectangle chartRect, IChartWindow window,
+            double price, int lane, Pen line)
+        {
+            if (!double.IsFinite(price)) return Rectangle.Empty;
+            double sy = window.CoordinatesConverter.GetChartY(price);
+            if (!double.IsFinite(sy) || sy < chartRect.Top + U(14) || sy >= chartRect.Bottom - U(14))
+                return Rectangle.Empty;
+            int py = (int)Math.Round(sy);
+            var grip = new Rectangle(chartRect.Right - U(49 + lane * 52),
+                py - U(13), U(42), U(26));
+            g.DrawLine(line, chartRect.Left, py, grip.Left, py);
+            return grip;
+        }
+
+        private static void DrawPriceHandle(Graphics g, Rectangle grip, string name, RenderResources res)
+        {
+            if (grip.IsEmpty) return;
+            g.FillRectangle(res.Background, grip);
+            g.DrawRectangle(res.Border, grip.X, grip.Y, grip.Width - 1, grip.Height - 1);
+            DrawCell(g, name, res.Font, res.Text, grip, res.Layout.Center);
+        }
+
         public override void OnPaintChart(PaintChartEventArgs args)
         {
             if (args.Graphics == null) return;
@@ -629,135 +983,96 @@ namespace QuantowerMoneyManagement
 
                 Rectangle r = args.Rectangle;
                 ClearHitTargets();
-                // Do not shrink targets/text below the minimum logical layout size.
-                if (r.Width < 324 || r.Height < 232)
-                {
-                    CloseEditor();
-                    return;
-                }
+                if (r.Width < 430 || r.Height < 290) return;
 
                 Graphics g = args.Graphics;
                 float requestedScale = Math.Clamp(g.DpiX / 96f, 1f, 2f);
-                layoutScale = Math.Min(requestedScale, Math.Min(r.Width / 324f, r.Height / 232f));
+                layoutScale = Math.Min(requestedScale, Math.Min(r.Width / 430f, r.Height / 290f));
                 chartBounds = r;
-                ResolvePalette();
-                using var background = new SolidBrush(effectivePanelColor);
-                using var text = new SolidBrush(effectiveTextColor);
-                using var line = new Pen(StopColor, 1.5f * layoutScale);
-                using var border = new Pen(effectiveBorderColor, Math.Max(1f, layoutScale));
-                using var selected = new SolidBrush(effectiveSelectedColor);
-                using var font = new Font("Segoe UI", 13f * layoutScale, FontStyle.Regular, GraphicsUnit.Pixel);
-                using var small = new Font("Segoe UI", 12f * layoutScale, FontStyle.Regular, GraphicsUnit.Pixel);
-                using var layout = new TextLayout();
+                refreshRequested = false;
+                RenderResources res = GetRenderResources();
+                var background = res.Background;
+                var text = res.Text;
+                var selected = res.Selected;
+                var border = res.Border;
+                var font = res.Font;
+                var small = res.Small;
+                var layout = res.Layout;
 
-                int w = U(258), h = U(190);
+                int w = U(258), h = U(272);
                 Point pos = ClampPanelOffset(r, w, h,
-                    panelPositionSet ? panelOffset.X : r.Width - U(56) - w,
+                    panelPositionSet ? panelOffset.X : r.Width - U(160) - w,
                     panelPositionSet ? panelOffset.Y : U(35));
                 int x = r.Left + pos.X, y = r.Top + pos.Y;
                 panel = new Rectangle(x, y, w, h);
-                button = new Rectangle(panel.Right - U(49), y + U(5), U(42), U(26));
+                rewardButton = new Rectangle(panel.Right - U(49), y + U(5), U(42), U(26));
+                button = new Rectangle(rewardButton.Left - U(47), y + U(5), U(42), U(26));
                 panelHeader = new Rectangle(x + U(5), y + U(3), button.Left - x - U(9), U(30));
                 int valueX = x + w / 2;
                 int valueW = panel.Right - valueX - U(7);
                 int half = (valueW - U(4)) / 2;
-                usdButton = new Rectangle(valueX, y + U(38), half, U(26));
-                percentButton = new Rectangle(valueX + half + U(4), y + U(38), valueW - half - U(4), U(26));
-                riskButton = new Rectangle(valueX, y + U(69), valueW, U(28));
+                marketButton = new Rectangle(valueX, y + U(38), half, U(26));
+                limitButton = new Rectangle(valueX + half + U(4), y + U(38), valueW - half - U(4), U(26));
+                usdButton = new Rectangle(valueX, y + U(69), half, U(26));
+                percentButton = new Rectangle(valueX + half + U(4), y + U(69), valueW - half - U(4), U(26));
+                riskButton = new Rectangle(valueX, y + U(100), valueW, U(28));
 
-                // Preserve the verified SL creation/dragging mechanism.
-                if (double.IsFinite(stopPrice))
-                {
-                    double stopY = window.CoordinatesConverter.GetChartY(stopPrice);
-                    if (double.IsFinite(stopY) && stopY >= r.Top + U(14) && stopY < r.Bottom - U(14))
-                    {
-                        int py = (int)Math.Round(stopY);
-                        handle = new Rectangle(r.Right - U(49), py - U(13), U(42), U(26));
-                        g.DrawLine(line, r.Left, py, handle.Left, py);
-                        g.FillRectangle(background, handle);
-                        g.DrawRectangle(border, handle.X, handle.Y, handle.Width - 1, handle.Height - 1);
-                        DrawCell(g, "SL", font, text, handle, layout.Center);
-                    }
-                }
+                // Handles use separate lanes so equal/nearby prices can be moved
+                // independently. Draw the stop handle last, keeping its priority clear.
+                if (rewardEnabled) rewardHandle = DrawPriceLine(g, r, window, rewardPrice, 2, res.Reward);
+                if (limitMode) entryHandle = DrawPriceLine(g, r, window, entryPrice, 1, res.Entry);
+                handle = DrawPriceLine(g, r, window, stopPrice, 0, res.Stop);
+                DrawPriceHandle(g, rewardHandle, "RR", res);
+                DrawPriceHandle(g, entryHandle, "Entry", res);
+                DrawPriceHandle(g, handle, "SL", res);
 
-                string status = Preview(stopPrice, out int? quantity);
+                string status = Preview(out int? quantity, out string rr, out string rewardStatus);
                 string risk = riskBudget.HasValue
                     ? riskBudget.Value.ToString("0.##", CultureInfo.InvariantCulture) + (percentMode ? " %" : " $")
                     : (percentMode ? "Set %" : "Set USD");
                 string stopText = double.IsFinite(stopPrice)
-                    ? stopPrice.ToString("0.##", CultureInfo.InvariantCulture)
-                    : "—";
+                    ? stopPrice.ToString("0.##", CultureInfo.InvariantCulture) : "—";
+                string entryText = !limitMode ? "Market" : double.IsFinite(entryPrice)
+                    ? entryPrice.ToString("0.##", CultureInfo.InvariantCulture) : "—";
 
                 g.FillRectangle(background, panel);
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
-                // A small grip identifies the only region that moves the panel.
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "Money Management", font, text,
+                DrawCell(g, "MM v0.4", font, text,
                     new Rectangle(x + U(24), y + U(3), button.Left - x - U(28), U(30)), layout.Near);
-                DrawButton(g, button, "SL", font, text, background, border, layout);
-                DrawCell(g, "Risk mode", font, text,
-                    new Rectangle(x + U(7), y + U(38), valueX - x - U(10), U(26)), layout.Near);
+                DrawButton(g, button, "SL", font, text, double.IsFinite(stopPrice) ? selected : background, border, layout);
+                DrawButton(g, rewardButton, rewardEnabled ? "[RR]" : "RR", font, text,
+                    rewardEnabled ? selected : background, border, layout);
+
+                int labelWidth = valueX - x - U(10);
+                DrawCell(g, "Order type", font, text, new Rectangle(x + U(7), y + U(38), labelWidth, U(26)), layout.Near);
+                DrawButton(g, marketButton, limitMode ? "Market" : "[Market]", small, text, limitMode ? background : selected, border, layout);
+                DrawButton(g, limitButton, limitMode ? "[Limit]" : "Limit", small, text, limitMode ? selected : background, border, layout);
+                DrawCell(g, "Risk mode", font, text, new Rectangle(x + U(7), y + U(69), labelWidth, U(26)), layout.Near);
                 DrawButton(g, usdButton, percentMode ? "$" : "[$]", font, text, percentMode ? background : selected, border, layout);
                 DrawButton(g, percentButton, percentMode ? "[%]" : "%", font, text, percentMode ? selected : background, border, layout);
-
-                DrawCell(g, "Risk", font, text,
-                    new Rectangle(x + U(7), y + U(69), valueX - x - U(10), U(28)), layout.Near);
+                DrawCell(g, "Risk", font, text, new Rectangle(x + U(7), y + U(100), labelWidth, U(28)), layout.Near);
                 DrawButton(g, riskButton, risk, font, text, selected, border, layout);
-                DrawCell(g, "Stop Loss", font, text,
-                    new Rectangle(x + U(7), y + U(100), valueX - x - U(10), U(23)), layout.Near);
-                DrawCell(g, stopText, font, text,
-                    new Rectangle(valueX, y + U(100), valueW, U(23)), layout.Far);
-                DrawCell(g, "Contracts (est.)", font, text,
-                    new Rectangle(x + U(7), y + U(124), valueX - x - U(10), U(23)), layout.Near);
-                DrawCell(g, quantity?.ToString(CultureInfo.InvariantCulture) ?? "—", font, text,
-                    new Rectangle(valueX, y + U(124), valueW, U(23)), layout.Far);
-                DrawCell(g, status, small, text, new Rectangle(x + U(7), y + U(148), w - U(14), U(19)), layout.Near);
+                DrawValueRow(g, "Entry", entryText, x, y + U(132), valueX, valueW, res);
+                DrawValueRow(g, "Stop Loss", stopText, x, y + U(154), valueX, valueW, res);
+                DrawValueRow(g, "Contracts (est.)", quantity?.ToString(CultureInfo.InvariantCulture) ?? "—",
+                    x, y + U(176), valueX, valueW, res);
+                DrawValueRow(g, "Risk : Reward", rr, x, y + U(198), valueX, valueW, res);
+                DrawCell(g, status, small, text, new Rectangle(x + U(7), y + U(220), w - U(14), U(17)), layout.Near);
+                DrawCell(g, rewardStatus, small, text, new Rectangle(x + U(7), y + U(237), w - U(14), U(17)), layout.Near);
                 DrawCell(g, "Preview only | Account/day unchecked", small, text,
-                    new Rectangle(x + U(7), y + U(168), w - U(14), U(18)), layout.Near);
-
-                if (editingRisk)
-                    DrawRiskEditor(g, r, font, small, text, background, selected, border, layout);
+                    new Rectangle(x + U(7), y + U(254), w - U(14), U(16)), layout.Near);
             }
         }
 
-        private void DrawRiskEditor(Graphics g, Rectangle chartRectangle, Font font, Font small,
-            Brush text, Brush background, Brush selected, Pen border, TextLayout layout)
+        private void DrawValueRow(Graphics g, string name, string value, int x, int y,
+            int valueX, int valueW, RenderResources res)
         {
-            int w = panel.Width, h = U(220);
-            int x = panel.Left;
-            int y = panel.Bottom + U(4);
-            // Prefer a separate keypad below the panel, then above it. In a
-            // short chart it is a temporary overlay, always fully inside bounds.
-            if (y + h > chartRectangle.Bottom - U(5))
-                y = panel.Top - U(4) - h;
-            y = Math.Clamp(y, chartRectangle.Top + U(5), chartRectangle.Bottom - h - U(5));
-            editor = new Rectangle(x, y, w, h);
-            g.FillRectangle(background, editor);
-            g.DrawRectangle(border, editor.X, editor.Y, editor.Width - 1, editor.Height - 1);
-
-            DrawCell(g, percentMode ? "Risk (%)" : "Risk (USD)", small, text,
-                new Rectangle(x + U(6), y + U(3), w - U(12), U(19)), layout.Near);
-            Rectangle display = new Rectangle(x + U(6), y + U(24), w - U(12), U(28));
-            g.FillRectangle(selected, display);
-            DrawCell(g, draftRisk.Length == 0 ? "—" : draftRisk, font, text,
-                new Rectangle(display.X + U(4), display.Y, display.Width - U(8), display.Height), layout.Far);
-
-            int keyWidth = (w - U(20)) / 3;
-            int keyHeight = U(26);
-            for (int i = 0; i < digitKeys.Length; i++)
-            {
-                digitKeys[i] = new Rectangle(x + U(6) + (i % 3) * (keyWidth + U(4)),
-                    y + U(57 + (i / 3) * 29), keyWidth, keyHeight);
-                DrawButton(g, digitKeys[i], KeyLabels[i], font, text, background, border, layout);
-            }
-
-            int actionWidth = (w - U(16)) / 2;
-            cancelKey = new Rectangle(x + U(6), y + U(174), actionWidth, U(26));
-            applyKey = new Rectangle(cancelKey.Right + U(4), y + U(174), w - U(16) - actionWidth, U(26));
-            DrawButton(g, cancelKey, "Cancel", font, text, background, border, layout);
-            DrawButton(g, applyKey, "Apply", font, text, selected, border, layout);
-            DrawCell(g, editorError, small, text, new Rectangle(x + U(6), y + U(201), w - U(12), U(17)), layout.Near);
+            DrawCell(g, name, res.Font, res.Text,
+                new Rectangle(x + U(7), y, valueX - x - U(10), U(22)), res.Layout.Near);
+            DrawCell(g, value, res.Font, res.Text,
+                new Rectangle(valueX, y, valueW, U(22)), res.Layout.Far);
         }
     }
 }
