@@ -1,4 +1,4 @@
-// Quantower Money Management — phase 07, read-only prototype (build 0.4.16).
+// Quantower Money Management — phase 07, read-only prototype (build 0.4.17).
 // Three TEST-only click plans: Execute, BE, Close 50%.
 // TEST left-click ownership is separate from eligibility. Even a rejected or
 // cancelled gesture consumes its observed release; native capture/dispatch
@@ -7,6 +7,10 @@
 // explicitly matching Order.PositionId in the same account/connection/contract.
 // Missing/conflicting identifiers or ambiguous orders never establish coverage.
 // The previous direct-SL requirement for Execute remains unchanged.
+// An explicit blocked management click can inspect a missing-link case:
+// one observed Stop's remaining/open quantity and presence of GroupId.
+// GroupId (documented as a MAM order group) is not a position association.
+// The diagnostic never establishes protection or enables an action.
 // TEMPORARY TEST-only clock tolerance: allow a source timestamp with known kind
 // up to 1000 ms ahead of local UTC to exercise the local TEST checks.
 // The strict guard remains unchanged; do not use the test reader for
@@ -287,14 +291,14 @@ namespace QuantowerMoneyManagement
             internal readonly double StopPrice;
             // Extra read-only fields for tentative click plans. An empty action
             // issue never certifies authoritative broker state.
-            internal readonly string ActionIssue, PositionId, StopId, TargetId;
+            internal readonly string ActionIssue, PositionId, StopId, TargetId, LinkDiagnostic;
             internal readonly int OpenQuantity;
             internal readonly double OpenPrice, TargetPrice;
             internal readonly bool StopByPositionId;
             internal Result(string warning, bool? positionLong = null, double stopPrice = double.NaN,
                 string actionIssue = "State unchecked", string positionId = null, int openQuantity = 0,
                 double openPrice = double.NaN, string stopId = null, string targetId = null,
-                double targetPrice = double.NaN, bool stopByPositionId = false)
+                double targetPrice = double.NaN, bool stopByPositionId = false, string linkDiagnostic = null)
             {
                 Warning = warning;
                 PositionLong = positionLong;
@@ -307,6 +311,7 @@ namespace QuantowerMoneyManagement
                 TargetId = targetId;
                 TargetPrice = targetPrice;
                 StopByPositionId = stopByPositionId;
+                LinkDiagnostic = linkDiagnostic;
             }
         }
 
@@ -360,9 +365,68 @@ namespace QuantowerMoneyManagement
             !string.IsNullOrEmpty(account.ConnectionId) && !string.IsNullOrEmpty(symbol.Id) &&
             !string.IsNullOrEmpty(symbol.ConnectionId);
 
+        // A diagnostic, NOT an association rule. Read the same bounded
+        // snapshot only on a rejected management click. Do not emit identifiers,
+        // group values, remarks, or personal account data. Never make an
+        // ordinary opposite Stop appear to be a verified protective order.
+        private static string DescribeMissingLink(Position position, Order[] orders,
+            Account selected, Symbol symbol, string id, string conn, string symbolId,
+            string positionId, double open, Side side)
+        {
+            if (position == null || orders == null || orders.Length > 2048 ||
+                !WholePositive(open)) return "Blocked | State unchecked";
+            Order stop = null;
+            int scopedOrders = 0;
+            foreach (Order candidate in orders)
+            {
+                if (candidate == null) return "Blocked | State unchecked";
+                if (!string.Equals(candidate.ConnectionId, conn, StringComparison.Ordinal)) continue;
+                if (!UsableIdentity(candidate.Account, candidate.Symbol))
+                    return "Blocked | State unchecked";
+                if (!SameIdentity(id, conn, symbolId, candidate.Account, candidate.Symbol)) continue;
+                scopedOrders++;
+                if (string.Equals(candidate.OrderTypeId, OrderType.Stop, StringComparison.Ordinal))
+                    stop = candidate;
+            }
+            if (scopedOrders != 1)
+                return "Blocked | Orders " + scopedOrders.ToString(CultureInfo.InvariantCulture);
+            if (stop == null) return "Blocked | No Stop";
+            string stopId = stop.Id;
+            if (string.IsNullOrEmpty(stopId) || !string.IsNullOrEmpty(stop.PositionId) ||
+                !OpenCandidate(stop.Status.ToString()))
+                return "Blocked | Stop state unchecked";
+            if (stop.Side != (side == Side.Buy ? Side.Sell : Side.Buy))
+                return "Blocked | Stop side mismatch";
+            double quantity = stop.RemainingQuantity;
+            double price = stop.TriggerPrice;
+            if (!WholePositive(quantity) || !SamePrice(price, price))
+                return "Blocked | Stop qty/price unknown";
+            // Presence only, not a relationship or even proof of a bracket.
+            bool groupPresent = !string.IsNullOrEmpty(stop.GroupId);
+            if (position.StopLoss != null || position.TakeProfit != null ||
+                position.Side != side || position.Quantity != open ||
+                !string.Equals(position.Id, positionId, StringComparison.Ordinal) ||
+                !string.Equals(position.ConnectionId, conn, StringComparison.Ordinal) ||
+                !SameIdentity(id, conn, symbolId, position.Account, position.Symbol) ||
+                !SameIdentity(id, conn, symbolId, selected, symbol) ||
+                symbol.Connection == null || symbol.Connection.State != ConnectionState.Connected ||
+                !string.Equals(stop.Id, stopId, StringComparison.Ordinal) ||
+                !string.IsNullOrEmpty(stop.PositionId) ||
+                !string.Equals(stop.ConnectionId, conn, StringComparison.Ordinal) ||
+                !SameIdentity(id, conn, symbolId, stop.Account, stop.Symbol) ||
+                !string.Equals(stop.OrderTypeId, OrderType.Stop, StringComparison.Ordinal) ||
+                !OpenCandidate(stop.Status.ToString()) ||
+                stop.Side != (side == Side.Buy ? Side.Sell : Side.Buy) ||
+                stop.RemainingQuantity != quantity || !SamePrice(stop.TriggerPrice, price) ||
+                groupPresent != !string.IsNullOrEmpty(stop.GroupId))
+                return "Blocked | State changed";
+            return "Blocked | STP " + quantity.ToString("0", CultureInfo.InvariantCulture) + "/" +
+                open.ToString("0", CultureInfo.InvariantCulture) + (groupPresent ? " | Grp set" : " | Grp none");
+        }
+
         // Cache-only scan: throttled on repaint, freshly repeated on an
         // explicit TEST click. No new timer, network request or order mutation.
-        internal static Result Capture(Account selected, Symbol symbol)
+        internal static Result Capture(Account selected, Symbol symbol, bool diagnoseMissingLink = false)
         {
             try
             {
@@ -469,8 +533,17 @@ namespace QuantowerMoneyManagement
                         linked = candidate;
                     }
                     if (linked == null)
-                        return new Result(missingId ? "Stop PosId missing" :
-                            differentId ? "Stop PosId mismatch" : Unlinked, isLong);
+                    {
+                        string failure = missingId ? "Stop PosId missing" :
+                            differentId ? "Stop PosId mismatch" : Unlinked;
+                        // Diagnostics are opt-in per explicit blocked click;
+                        // the normal throttled paint scan is unchanged.
+                        if (missingId && diagnoseMissingLink)
+                            return new Result(failure, isLong, linkDiagnostic:
+                                DescribeMissingLink(position, orders, selected, symbol, id, conn,
+                                    symbolId, positionId, open, side));
+                        return new Result(failure, isLong);
+                    }
                     linkedId = linked.Id;
                     stop = linked.TriggerPrice;
                     if (string.IsNullOrEmpty(linkedId) || !SamePrice(stop, stop))
@@ -1828,6 +1901,19 @@ namespace QuantowerMoneyManagement
                     else
                         issue = "Quote OK | Entry blocked";
                 }
+                // This new path is diagnostic only. The rejected gesture is
+                // still owned and cannot become eligible even if a link appears.
+                if ((action == TestAction.BreakEven || action == TestAction.CloseHalf) &&
+                    testDrawn && issue == "Stop PosId missing" &&
+                    SameSetup(testDrawSetup, CurrentTestSetup()))
+                {
+                    var diagnostic = StopCoverageProbe.Capture(testDrawSetup.Account,
+                        testDrawSetup.Symbol, true);
+                    testFeedback = diagnostic.Warning == issue &&
+                        !string.IsNullOrEmpty(diagnostic.LinkDiagnostic)
+                        ? diagnostic.LinkDiagnostic : "Blocked | State changed";
+                    return;
+                }
                 testFeedback = "Test blocked: " + issue;
                 return;
             }
@@ -2996,7 +3082,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.16", font, text,
+                DrawCell(g, "MM v0.4.17", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
