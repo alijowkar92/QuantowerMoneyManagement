@@ -1,6 +1,7 @@
-// Quantower Money Management — controlled Trading Simulator entry trial (build 0.4.19).
-// Live is not authorized. Only Execute on a verified Simulator may submit one Market
-// request with a native absolute SL. BE/Close 50% are disabled in this trial.
+// Quantower Money Management — controlled Trading Simulator entry trial (build 0.4.20).
+// Live is not authorized. Only Execute on a verified flat Simulator may submit one Market
+// request per explicit click with a native absolute SL. Confirmed trials can repeat.
+// BE/Close 50% remain disabled. Unknown submit outcomes are not retried.
 // Correlate immutable Trade and OrdersHistoryAdded records by the returned
 // exact OrderId; terminal history is cumulative, never a sum of history rows.
 // A confirmed entry fill is distinct from explicitly linked SL coverage.
@@ -740,17 +741,17 @@ namespace QuantowerMoneyManagement
 
     // Pure, local TEST rules. Nothing returned here is an order request or
     // broker acknowledgement. A real execution adapter is deliberately absent.
-    // A deliberately narrow, one-shot integration experiment. No mutable
+    // A deliberately narrow, repeatable integration experiment. No mutable
     // connection names, price/size matching, or inference of protective intent.
     // The only PlaceOrder call in the entire source is inside this class.
     internal static class SimulatorEntryTrial
     {
-        private const int MaxAttemptsPerProcess = 256;
+        private const int MaxUnverifiedAccounts = 256;
         private const int MaxFillEvents = 2048;
         private const int ObserveIterations = 80;
         private const int ObserveIntervalMs = 125;
         private static readonly object attemptGate = new object();
-        private static readonly HashSet<(string connection, string account)> attempted = new();
+        private static readonly HashSet<(string connection, string account)> unresolved = new();
         private static bool inFlight;
 
         internal static bool IsCandidate(Account a, Symbol s)
@@ -777,24 +778,75 @@ namespace QuantowerMoneyManagement
             catch (Exception) { return false; }
         }
 
-        internal static bool AlreadyAttempted(Account a)
+        // A confirmed previous submission does not consume any lifetime quota.
+        // Uncertain requests stay reserved per account; all indicator instances
+        // share the single process-wide in-flight reservation.
+        private static string GateIssue(Account a)
         {
-            if (a == null) return true;
-            lock (attemptGate)
-                return inFlight || attempted.Count >= MaxAttemptsPerProcess || attempted.Contains((a.ConnectionId, a.Id));
-        }
-
-        // Reserve once per simulator account, even across indicator instances.
-        // Never retry on a timeout, exception, lost response or rejection.
-        private static bool Reserve(Account a, Symbol s)
-        {
-            if (!ExactSimulator(a, s)) return false;
+            if (a == null) return "Sim state unchecked";
             lock (attemptGate)
             {
-                if (inFlight || attempted.Count >= MaxAttemptsPerProcess ||
-                    !attempted.Add((a.ConnectionId, a.Id))) return false;
+                if (inFlight) return "Sim request pending";
+                if (unresolved.Contains((a.ConnectionId, a.Id))) return "Sim outcome unchecked";
+                if (unresolved.Count >= MaxUnverifiedAccounts) return "Sim state unchecked";
+                return "";
+            }
+        }
+
+        // All symbols of the selected Simulator account must be flat, with
+        // no outstanding orders. Do not clear the gate by switching symbols.
+        // Inspect only the bounded local SDK cache; never cancel or modify.
+        private static bool NoAccountActivity(Account a, TradingObject[] items)
+        {
+            if (items == null || items.Length > 2048) return false;
+            foreach (TradingObject item in items)
+            {
+                if (item == null || string.IsNullOrEmpty(item.ConnectionId)) return false;
+                if (!string.Equals(item.ConnectionId, a.ConnectionId, StringComparison.Ordinal)) continue;
+                if (item.Account == null || string.IsNullOrEmpty(item.Account.Id) ||
+                    !string.Equals(item.Account.ConnectionId, a.ConnectionId, StringComparison.Ordinal) ||
+                    item.Symbol == null || string.IsNullOrEmpty(item.Symbol.Id) ||
+                    !string.Equals(item.Symbol.ConnectionId, a.ConnectionId, StringComparison.Ordinal))
+                    return false;
+                if (string.Equals(item.Account.Id, a.Id, StringComparison.Ordinal)) return false;
+            }
+            return true;
+        }
+
+        private static bool AccountFlat(Account a, Symbol s)
+        {
+            if (!ExactSimulator(a, s)) return false;
+            try
+            {
+                return NoAccountActivity(a, Core.Instance.Positions) &&
+                    NoAccountActivity(a, Core.Instance.Orders) && ExactSimulator(a, s);
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static bool Reserve(Account a, Symbol s, out (string connection, string account) key)
+        {
+            key = default;
+            if (!ExactSimulator(a, s)) return false;
+            key = (a.ConnectionId, a.Id);
+            lock (attemptGate)
+            {
+                if (inFlight || unresolved.Count >= MaxUnverifiedAccounts ||
+                    !unresolved.Add(key)) return false;
                 inFlight = true;
                 return true;
+            }
+        }
+
+        private static void Release((string connection, string account) key, bool submitted, bool terminal)
+        {
+            lock (attemptGate)
+            {
+                // A failed preflight did not send. A verified full terminal
+                // fill also permits a subsequent explicit flat-account click.
+                // All other outcomes remain blocked; never send a retry.
+                if (!submitted || terminal) unresolved.Remove(key);
+                inFlight = false;
             }
         }
 
@@ -807,8 +859,9 @@ namespace QuantowerMoneyManagement
             if (reward) return "Sim trial: TP off";
             if (scope.PositionLong.HasValue) return "Sim trial: need flat";
             if (TestPlanRules.ScopeIssue(scope).Length != 0) return "State unchecked";
-            if (AlreadyAttempted(a)) return "Sim trial used";
-            return "";
+            string gate = GateIssue(a);
+            if (gate.Length != 0) return gate;
+            return AccountFlat(a, s) ? "" : "Sim account not flat";
         }
 
         private static bool SameScope(Account a, Symbol s, TradingObject item)
@@ -1143,6 +1196,19 @@ namespace QuantowerMoneyManagement
             return prefix + "SL " + legs + " leg(s)";
         }
 
+        // A terminal order is independent of SL ownership. A filled exact
+        // OrderId plus no explicit contradictory fill evidence removes only
+        // the unresolved-submission reservation, NOT the flat-account checks.
+        private static bool TerminalEntry(TradeEvidence trade, HistoryEvidence order, int quantity)
+        {
+            if (!order.Confirmed || order.Quantity != quantity ||
+                !string.IsNullOrEmpty(order.Issue) || trade.Conflict ||
+                (trade.Quantity == quantity && Math.Abs(order.Average - trade.Average) > 0.0000001m))
+                return false;
+            string pid = order.PositionId;
+            return MergePositionId(ref pid, trade.PositionId);
+        }
+
         // This is the single isolated submission boundary. Both the SDK
         // connection-type guard and exact identity are repeated immediately
         // before the call. A successful response is only a request outcome.
@@ -1175,13 +1241,18 @@ namespace QuantowerMoneyManagement
                 !StopCoverageProbe.SamePrice(request.StopLoss.Price, stop) ||
                 market.ValidateOrderRequestParameters(request).State != ValidateState.Valid)
                 return "Sim blocked: request invalid";
-            using var collector = new FillCollector(a, s);
-            if (!finalCheck() || !Reserve(a, s)) return "Sim blocked: setup changed";
+            if (!finalCheck() || !AccountFlat(a, s) ||
+                !Reserve(a, s, out var key)) return "Sim blocked: setup changed";
+            bool submitted = false, terminal = false;
             try
             {
-                // Recheck after the process-wide reservation as well. If the
-                // setup changes here, the one-shot reservation remains spent.
-                if (!finalCheck() || !sessionActive() || !ExactSimulator(request.Account, request.Symbol) ||
+                // Attach before sending, then recheck the full account after
+                // reserving. Failed preflight releases the unused reservation.
+                using var collector = new FillCollector(a, s);
+                if (!finalCheck() || !sessionActive() || !AccountFlat(a, s) ||
+                    !ExactSimulator(request.Account, request.Symbol) ||
+                    !string.Equals(a.ConnectionId, key.connection, StringComparison.Ordinal) ||
+                    !string.Equals(a.Id, key.account, StringComparison.Ordinal) ||
                     !ReferenceEquals(request.Account, a) || !ReferenceEquals(request.Symbol, s) ||
                     !string.Equals(request.ConnectionId, a.ConnectionId, StringComparison.Ordinal) ||
                     request.Quantity != quantity || request.Side != side ||
@@ -1191,6 +1262,7 @@ namespace QuantowerMoneyManagement
                     !StopCoverageProbe.SamePrice(request.StopLoss.Price, stop) || request.TakeProfit != null)
                     return "Sim blocked: state changed";
                 // Exactly one explicit request, never retry or send from an event.
+                submitted = true;
                 TradingOperationResult result = Core.Instance.PlaceOrder(request);
                 if (result == null || result.Status != TradingOperationResultStatus.Success ||
                     string.IsNullOrEmpty(result.OrderId)) return "Sim request unverified";
@@ -1201,12 +1273,29 @@ namespace QuantowerMoneyManagement
                     if (!sessionActive() || !ExactSimulator(a, s)) return "Sim: connection changed";
                     collector.Snapshot(orderId, side, quantity, out TradeEvidence trade, out HistoryEvidence order);
                     state = Reconcile(a, s, side, quantity, stop, trade, order, out bool complete);
-                    if (complete) return state;
+                    if (complete)
+                    {
+                        terminal = TerminalEntry(trade, order, quantity) &&
+                            sessionActive() && ExactSimulator(a, s);
+                        return state;
+                    }
                     Thread.Sleep(ObserveIntervalMs);
                 }
+                // Final observation includes events arriving during the last
+                // sleep. Never infer a terminal outcome from the display text.
+                if (!sessionActive() || !ExactSimulator(a, s)) return "Sim: connection changed";
+                collector.Snapshot(orderId, side, quantity, out TradeEvidence lastTrade, out HistoryEvidence lastOrder);
+                state = Reconcile(a, s, side, quantity, stop, lastTrade, lastOrder, out _);
+                terminal = TerminalEntry(lastTrade, lastOrder, quantity) &&
+                    sessionActive() && ExactSimulator(a, s);
                 return "Sim: " + state;
             }
-            finally { lock (attemptGate) inFlight = false; }
+            catch
+            {
+                terminal = false;
+                throw;
+            }
+            finally { Release(key, submitted, terminal); }
         }
     }
 
@@ -3648,7 +3737,7 @@ namespace QuantowerMoneyManagement
                 g.DrawRectangle(border, panel.X, panel.Y, panel.Width - 1, panel.Height - 1);
                 for (int i = 0; i < 3; i++)
                     g.DrawLine(border, x + U(9), y + U(12 + i * 4), x + U(19), y + U(12 + i * 4));
-                DrawCell(g, "MM v0.4.19", font, text,
+                DrawCell(g, "MM v0.4.20", font, text,
                     new Rectangle(x + U(24), y + U(3), panelHeader.Right - x - U(24), U(30)), layout.Near);
                 g.DrawRectangle(border, collapseButton.X, collapseButton.Y,
                     collapseButton.Width - 1, collapseButton.Height - 1);
